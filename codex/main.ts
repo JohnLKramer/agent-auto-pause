@@ -1,0 +1,147 @@
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { applyReadings, expirePause, gate, handoffWritten, isActive, isHandoffFile, takeNotices, turnEnd } from '../core/engine.ts'
+import type { Reading, Session } from '../core/engine.ts'
+import { isSafeShell } from '../core/shell.ts'
+import { canon, classify, patchPaths, patchTarget } from './calls.ts'
+import { nodeIo } from './io.ts'
+import { loadSettings } from './settings.ts'
+import { withState } from './store.ts'
+import type { Extra } from './store.ts'
+import { readUsage } from './usage.ts'
+
+// The Codex adapter for core/engine.ts: Codex runs this once per hook event with the event as JSON on stdin,
+// and it prints exactly one JSON object. State lives in $PLUGIN_DATA, one file per session, changed under its lock.
+// Any error prints a systemMessage and nothing else, so a bug here never blocks a tool.
+
+type Event = Record<string, unknown>
+type Out = Record<string, unknown>
+type Env = Record<string, string | undefined>
+
+const MAX_PROMPTS = 3
+const MAX_PROMPT_CHARS = 20_000 // session facts keep 400; the rest would only slow every locked load
+const MAX_EDITED = 200
+// The gate's list of allowed reads names Claude's tools; Codex reads with the shell.
+const CLAUDE_READS = '(Read, Grep, Glob, read-only git without pipes or quotes; use Read, not cat)'
+const CODEX_READS = '(cat or sed -n on files inside the project, read-only git without pipes or quotes, update_plan)'
+const USAGE_EVENTS = new Set(['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'])
+
+const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+const text = (v: unknown, what: string) => {
+  if (typeof v !== 'string' || !v) throw new Error(`Codex sent no ${what} in the hook input`)
+  return v
+}
+
+// Dev-only: pretend the 5-hour window has this many percent left. A value that is not a percent is a mistake to show.
+function simulation(env: Env): number | undefined {
+  const raw = env.AUTO_PAUSE_SIMULATE_PERCENT_LEFT
+  if (raw === undefined || raw.trim() === '') return
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n < 0 || n > 100) throw new Error(`AUTO_PAUSE_SIMULATE_PERCENT_LEFT "${raw}" is not a percent from 0 to 100`)
+  return n
+}
+
+// Read before the state lock is taken: the log can be large, and parallel tool calls wait on the lock.
+function usageNow(transcript: unknown, sim: number | undefined): { readings: Reading[]; problem?: string } {
+  const u = readUsage(typeof transcript === 'string' ? transcript : null)
+  if (sim === undefined) return 'problem' in u ? { readings: [], problem: u.problem } : u
+  // No resetsAt: a stable window key, so the simulated window never looks like a reset.
+  const others = 'readings' in u ? u.readings.filter(r => r.kind !== 'five_hour') : []
+  return { readings: [...others, { kind: 'five_hour', percentUsed: 100 - sim, label: '5-hour' }] }
+}
+
+const context = (hookEventName: string, lines: string[]): Out =>
+  lines.length ? { hookSpecificOutput: { hookEventName, additionalContext: lines.join('\n\n') } } : {}
+
+async function postToolUse(s: Session, extra: Extra, ev: Event): Promise<string[]> {
+  const input = isObj(ev.tool_input) ? ev.tool_input : {}
+  const out: string[] = []
+  if (ev.tool_name === 'apply_patch' && typeof input.command === 'string') {
+    for (const p of patchPaths(input.command)) {
+      const file = await patchTarget(s, p)
+      const real = await canon(file)
+      extra.editedPaths = [...extra.editedPaths.filter(f => f !== real), real].slice(-MAX_EDITED)
+      if (isHandoffFile(s.cfg, file)) out.push(...(await handoffWritten(s, file)).context)
+    }
+  }
+  if (ev.tool_name === 'update_plan') {
+    const items = Array.isArray(input.plan) ? input.plan : Array.isArray(input.items) ? input.items : undefined
+    if (items) extra.todos = items.filter(isObj).map(i => ({ content: i.step ?? i.content, status: i.status }))
+  }
+  return [...takeNotices(s), ...out]
+}
+
+async function handle(ev: Event, env: Env): Promise<Out> {
+  const name = text(ev.hook_event_name, 'hook_event_name')
+  const id = text(ev.session_id, 'session_id')
+  const cwd = text(ev.cwd, 'cwd')
+  const dataDir = env.PLUGIN_DATA
+  if (!dataDir) throw new Error('PLUGIN_DATA is not set, so there is nowhere to keep session state')
+  const cfg = loadSettings(env.CODEX_HOME || join(homedir(), '.codex'))
+  const sim = simulation(env)
+  const usage = USAGE_EVENTS.has(name) ? usageNow(ev.transcript_path, sim) : undefined
+  const notices: string[] = []
+  const out = await withState(dataDir, id, async (state, extra): Promise<Out> => {
+    const s: Session = {
+      io: nodeIo(cwd, dataDir, notices), cfg, state, id, cwd, simulated: sim !== undefined,
+      facts: async () => ({ userTexts: [...extra.userTexts], editedPaths: [...extra.editedPaths], todos: [...extra.todos] }),
+    }
+    if (usage?.readings.length) await applyReadings(s, usage.readings)
+    switch (name) {
+      case 'SessionStart':
+        // Silence at start means Codex has not trusted the hooks.
+        return {
+          systemMessage: ['auto-pause active.', ...cfg.notes].join(' '),
+          hookSpecificOutput: { hookEventName: name, additionalContext: `auto-pause is on: near the usage limit it pauses the session and asks for a handoff in ${cfg.dir}/ at the project root. A file there named in a prompt is a handoff to resume from.` },
+        }
+      case 'UserPromptSubmit':
+        if (typeof ev.prompt === 'string') extra.userTexts = [...extra.userTexts, ev.prompt.slice(0, MAX_PROMPT_CHARS)].slice(-MAX_PROMPTS)
+        return context(name, takeNotices(s))
+      case 'PreToolUse': {
+        await expirePause(s)
+        if (!isActive(state)) return {} // the gate lets everything through; skip classifying
+        const deny = gate(s, await classify(ev.tool_name, ev.tool_input, s))
+        return deny === undefined ? {} : { hookSpecificOutput: { hookEventName: name, permissionDecision: 'deny', permissionDecisionReason: deny.replace(CLAUDE_READS, CODEX_READS) } }
+      }
+      case 'PermissionRequest': {
+        // Only the handoff and read-only git skip the prompt, as in Claude: never through a folder that leads
+        // outside the project, and no git in a repo whose config makes git run a program.
+        const { pause } = state
+        if (!isActive(state) || !pause || pause.outside) return {}
+        const call = await classify(ev.tool_name, ev.tool_input, s)
+        const command = isObj(ev.tool_input) ? ev.tool_input.command : undefined
+        const git = ev.tool_name === 'Bash' && call === 'rescue' && !pause.gitRisk && typeof command === 'string' && isSafeShell(command.trim(), pause.root)
+        return call === 'handoff' || git ? { hookSpecificOutput: { hookEventName: name, decision: { behavior: 'allow' } } } : {}
+      }
+      case 'PostToolUse':
+        return context(name, await postToolUse(s, extra, ev))
+      case 'Stop': {
+        const block = await turnEnd(s)
+        const r: Out = block === undefined ? {} : { decision: 'block', reason: block }
+        // Told once per session: a log without usage stays that way (an API key, or a format Codex changed).
+        const why = usage?.problem ?? (state.hasData ? undefined : 'every usage window in the log has already reset.')
+        if (why && !extra.told.includes('no-usage')) {
+          extra.told.push('no-usage')
+          r.systemMessage = `auto-pause is inactive: no usage reading after a full turn, so it cannot pause before the limit. ${why}`
+        }
+        return r
+      }
+      default:
+        return {}
+    }
+  })
+  // notify() messages (a facts-only handoff written, or why not) go to the user.
+  if (notices.length) out.systemMessage = [out.systemMessage, ...notices].filter(Boolean).join('\n')
+  return out
+}
+
+let out: Out
+try {
+  const ev: unknown = JSON.parse(readFileSync(0, 'utf8'))
+  if (!isObj(ev)) throw new Error('the hook input is not a JSON object')
+  out = await handle(ev, process.env)
+} catch (e) {
+  out = { systemMessage: `auto-pause error: ${e instanceof Error ? e.message : String(e)}` }
+}
+process.stdout.write(`${JSON.stringify(out)}\n`)

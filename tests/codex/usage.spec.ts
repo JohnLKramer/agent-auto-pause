@@ -41,6 +41,11 @@ test('an entry for another limit_id is ignored; one without limit_id counts', ()
   assert.deepEqual(readings(readUsage(temp('r.jsonl', plus() + noId))).map(x => [x.kind, x.percentUsed]), [['five_hour', 55]])
 })
 
+test('limit_id null counts as absent', () => {
+  const nullId = tokenCount({ limit_id: null, primary: { used_percent: 61, window_minutes: 300, resets_at: 1770000000 }, secondary: null })
+  assert.deepEqual(readings(readUsage(temp('r.jsonl', plus() + nullId))).map(x => [x.kind, x.percentUsed]), [['five_hour', 61]])
+})
+
 test('half-written last line is skipped', () => {
   const p = temp('r.jsonl', plus())
   const before = readUsage(p)

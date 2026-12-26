@@ -5,7 +5,7 @@ import type { Reading } from '../core/engine.ts'
 // Reads Codex's usage windows from its session log (the rollout JSONL that hooks get as transcript_path).
 // OpenAI documents this format as unstable, so anything unrecognized is a problem the user is told about, never a guess.
 // The entry used: the last {"type":"event_msg","payload":{"type":"token_count","rate_limits":{…}}} whose rate_limits
-// is not null and whose limit_id is "codex" or absent (other ids are separate per-model limits).
+// is not null and whose limit_id is "codex", null or absent (other ids are separate per-model limits).
 
 const TAIL = 256 * 1024
 
@@ -65,7 +65,8 @@ function lastEntry(text: string, cutStart: boolean): Found | undefined {
     if (rl === null || rl === undefined) continue
     if (typeof rl !== 'object' || Array.isArray(rl)) return { problem: `rate_limits is ${JSON.stringify(rl)}, not an object` }
     const id = (rl as Record<string, unknown>).limit_id
-    if (id !== undefined && id !== 'codex') continue
+    // null is how the app-server types an unset id (string | null), so it counts as absent.
+    if (id !== undefined && id !== null && id !== 'codex') continue
     return { rateLimits: rl as Record<string, unknown> }
   }
   return undefined

@@ -27,22 +27,24 @@ const ageOf = (p: string) => {
   try { return Date.now() - statSync(p).mtimeMs } catch { return 0 } // gone: not stale
 }
 
-// Removes a dead lock. Removers take turns under `<lock>.clear` and look at the lock's age again under it.
+// Removes a dead lock; true when this call removed it. Removers take turns under `<lock>.clear` and look at the lock's age again under it.
 // While a remover holds that, the lock can change only by its holder releasing it, and a lock older than STALE_MS
 // has no live holder. So a lock cleared and retaken by a live hook since this process looked is young and stays.
 // The clear lock is held for a few synchronous calls only. One older than STALE_MS means a remover died there,
 // and no process can tell safely what it left, so that throws for the user to delete it.
-function clearDead(lock: string) {
+function clearDead(lock: string): boolean {
   const clear = `${lock}.clear`
   try {
     mkdirSync(clear)
   } catch (e) {
     if ((e as { code?: unknown }).code !== 'EEXIST') throw new Error(`auto-pause could not create ${clear}: ${(e as Error).message}`)
     if (ageOf(clear) > STALE_MS) throw new Error(`auto-pause found ${clear}, left by a hook that died while removing a dead lock; delete it to go on`)
-    return // another process is removing it now
+    return false // another process is removing it now
   }
   try {
-    if (ageOf(lock) > STALE_MS) rmSync(lock, { recursive: true, force: true })
+    if (ageOf(lock) <= STALE_MS) return false
+    rmSync(lock, { recursive: true, force: true })
+    return true
   } finally {
     rmSync(clear, { recursive: true, force: true })
   }
@@ -75,8 +77,8 @@ export async function withLock<T>(file: string, fn: () => Promise<T>, { waitMs =
     }
     if (ageOf(lock) > STALE_MS) {
       beforeClear?.()
-      clearDead(lock)
-      continue
+      // Removed: try mkdir at once. Not removed (another remover is at it): wait like any held lock.
+      if (clearDead(lock)) continue
     }
     if (Date.now() - start >= waitMs) throw new LockTimeout(`auto-pause could not get the lock ${lock} within ${waitMs / 1000} s; another auto-pause hook holds it`)
     await sleep(RETRY_MS)

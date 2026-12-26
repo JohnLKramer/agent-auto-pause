@@ -127,6 +127,23 @@ test('a clear lock left by a dead remover throws naming it', async () => {
   await assert.rejects(withLock(file, async () => undefined, { waitMs: 200 }), (e: Error) => !(e instanceof LockTimeout) && e.message.includes(`${lock}.clear`))
 })
 
+test('a dead lock another remover is clearing is waited on, then gives up with LockTimeout', async () => {
+  const dir = tmp()
+  const file = join(dir, 'f.json')
+  const lock = `${file}.lock`
+  mkdirSync(lock)
+  const old = new Date(Date.now() - STALE_MS - 1000)
+  utimesSync(lock, old, old)
+  mkdirSync(`${lock}.clear`) // young: a remover is at work
+  let looks = 0
+  const t = Date.now()
+  await assert.rejects(withLock(file, async () => undefined, { waitMs: 300, beforeClear: () => { looks++ } }), LockTimeout)
+  assert.ok(Date.now() - t >= 290)
+  // It slept between tries (20 ms) rather than spinning.
+  assert.ok(looks < 50, `${looks} tries in 300 ms`)
+  assert.equal(existsSync(lock), true)
+})
+
 // Real processes taking turns at a dead lock. The race needs a remover to stall between seeing the dead lock and
 // clearing it, which this cannot force (the test above does); it checks the processes never hold the lock together.
 test('processes racing to clear a dead lock never hold it together', async () => {

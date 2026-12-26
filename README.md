@@ -144,9 +144,9 @@ codex plugin marketplace add JohnLKramer/agent-auto-pause --ref claude/codex-sup
 codex plugin add auto-pause@k45sle
 ```
 
-`--ref claude/codex-support` picks the branch that has Codex support. Once it is merged into the fork's default branch, leave `--ref` out. Instead of the second command you can type `/plugins` in Codex and install auto-pause from there.
+`--ref claude/codex-support` picks the branch that has Codex support. Once it is merged into the fork's default branch, leave `--ref` out. Instead of the second command you can type `/plugins` in Codex and install auto-pause from there (per OpenAI's docs; not yet checked here).
 
-Then trust the hooks. Codex runs no plugin hooks until you do. In the Codex CLI, type `/hooks`; in the Codex desktop app, use "Review hooks" or Settings > Hooks. A new session shows "auto-pause active". If it doesn't, the hooks are not trusted and nothing is protected.
+Then trust the hooks. Codex runs no plugin hooks until you do. In the Codex CLI, type `/hooks`; in the Codex desktop app, use "Review hooks" or Settings > Hooks (these names come from OpenAI's docs and are not yet checked here). A new session shows "auto-pause active". If it doesn't, the hooks are not trusted and nothing is protected.
 
 To update:
 

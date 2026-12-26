@@ -2,7 +2,12 @@
 
 The Codex adapter is built from OpenAI's documentation and tested with sample hook inputs. These checks need a real Codex (and Claude) under Nimbalyst. Until they pass, the README calls Codex support untested.
 
-Before you start: install the plugin in Codex (see the README), and trust its hooks (`/hooks` in the CLI, "Review hooks" or Settings > Hooks in the desktop app). Use a throwaway git project.
+Before you start: install the plugin in Codex (see the README), and trust its hooks (`/hooks` in the CLI, "Review hooks" or Settings > Hooks in the desktop app). These names come from OpenAI's docs; check 0 confirms them. Use a throwaway git project.
+
+## 0. The plugin and hook screens exist as documented
+
+- Do: in the Codex CLI, type `/plugins` and `/hooks`. In the Codex desktop app, look for a "Review hooks" prompt and for Settings > Hooks.
+- Expect: `/plugins` lists auto-pause from `k45sle` and can install it; `/hooks` lists the auto-pause hooks and lets you trust them; the desktop app has "Review hooks" and Settings > Hooks. Record any name that differs and fix the README, this checklist and the CHANGELOG.
 
 ## 1. Hooks find `node` under Nimbalyst
 

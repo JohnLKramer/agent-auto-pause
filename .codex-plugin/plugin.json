@@ -1,6 +1,6 @@
 {
   "name": "auto-pause",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Pauses Codex at a safe point before the usage limit and writes a handoff with a ready-to-paste resume prompt.",
   "author": {
     "name": "Kassle",

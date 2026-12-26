@@ -36,7 +36,7 @@ auto-pause's check is strict: the note must point to the current version of your
 
 The full comparison is in [docs/competitor-review.md](docs/competitor-review.md).
 
-Version 0.1.14. Still being tested. See [CHANGELOG.md](CHANGELOG.md).
+Version 0.3.0. Still being tested. Codex support is new and untested on a live Codex. See [CHANGELOG.md](CHANGELOG.md).
 
 ## What you need
 
@@ -122,6 +122,56 @@ claude plugin marketplace remove k45sle
 ```
 
 Your notes stay. Delete the `.handoffs` folder in a project if you don't want them.
+
+## Codex
+
+> [!WARNING]
+> **Untested on a live Codex.** The Codex part is built from OpenAI's documentation and tested with sample hook inputs only. [docs/codex-live-checklist.md](docs/codex-live-checklist.md) lists what still has to be checked.
+
+The same plugin also works in Codex: the same warning, pause, lock and checked note, in the same `.handoffs` folder. A note written in Codex can be resumed in Claude, and the other way round. The differences are in [docs/details.md](docs/details.md#claude-and-codex).
+
+You need Node 22.18 or newer (on Node 23, 23.6 or newer). Type `node --version` in the Terminal app to check.
+
+### Install in Codex
+
+Codex support is in the fork [JohnLKramer/agent-auto-pause](https://github.com/JohnLKramer/agent-auto-pause). `k45sle/Claude-auto-pause`, named in the Claude install above, does not have it yet. Install from a copy of the fork:
+
+```bash
+git clone https://github.com/JohnLKramer/agent-auto-pause.git
+```
+
+```bash
+codex plugin marketplace add "$PWD/agent-auto-pause"
+```
+
+```bash
+codex plugin add auto-pause@k45sle
+```
+
+If the Codex support is not on the fork's default branch yet, add `-b claude/codex-support` to the `git clone` line. Codex copies the whole folder into its own cache, files git doesn't track included, so install from a clean copy.
+
+Then start Codex, type `/hooks`, and trust the auto-pause hooks. Codex runs no plugin hooks until you do, and asks again after every update. A new session shows "auto-pause active". If it doesn't, the hooks are not trusted and nothing is protected.
+
+To update, run `git pull` in that folder, run the two `codex` commands again, and trust the hooks again in `/hooks`.
+
+### Use in Codex
+
+Codex has no plugin commands, so type these as a whole message. auto-pause answers them itself; they are not sent to the model.
+
+- `auto-pause status`: the state, the latest resume prompt for this folder, and past pauses.
+- `auto-pause release`: unblock the tools by hand. Only you can do this, not Codex.
+
+Codex reads its usage from its own session log. If the log has no usage figures (an API key, or a format Codex changed), Codex shows "auto-pause is inactive" once after a reply, and auto-pause does nothing in that session.
+
+### Settings in Codex
+
+Codex has no plugin settings, so put them in `auto-pause.json` in your Codex folder (`~/.codex`, or `$CODEX_HOME` if you set it). It takes the same names as the Claude settings, numbers without quotes:
+
+```json
+{ "pause_at_percent_left": 5, "handoff_dir": ".handoffs" }
+```
+
+If you use both tools, keep `handoff_dir` the same in both. Each tool looks in that folder to tell you about a newer note, so with two folders it misses the other tool's notes. `context_handoff_at_percent` does nothing in Codex.
 
 ## Good to know
 

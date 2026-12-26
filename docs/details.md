@@ -73,12 +73,39 @@ echo '{"pause_at_percent_left": "10"}' | claude plugin configure auto-pause@k45s
 - Usage figures arrive with each API response, so an idle session sees a threshold only on its next response.
 - On Claude Code installs managed by an organization, the Stop and StopFailure hooks run only if the organization lists the plugin, so the end-of-turn block and the facts-only handoff are off there.
 
+## Claude and Codex
+
+Untested on a live Codex: the Codex adapter (`codex/`) is built from OpenAI's hook and plugin documentation and tested with sample hook inputs. [codex-live-checklist.md](codex-live-checklist.md) lists what is left to check. Both adapters use the same rules in `core/`: thresholds, the warn, pause and gate steps, the handoff check, session facts, the facts-only handoff and the resume check. What differs:
+
+| | Claude | Codex |
+|---|---|---|
+| How the plugin runs | one module inside Claude Code | `node codex/hook.mjs`, a new process for every hook event; each session's state is a file in the plugin's data folder (`PLUGIN_DATA`), changed under a lock |
+| Usage reading | Claude Code passes it to the plugin | the last `token_count` entry with `rate_limits` in the session log (`transcript_path`). OpenAI documents this format as unstable. A 300-minute window uses the 5-hour thresholds; any window of a day or more uses the weekly ones and is labeled by its real length (a free plan showed 30 days) |
+| No usage data | `/auto-pause-status` says so | after a reply Codex shows once "auto-pause is inactive" and why; nothing is guessed |
+| Lock | tool calls refused | `PreToolUse` deny |
+| Allowed while locked | the handoff write, Read, Grep, Glob, read-only git | an `apply_patch` that touches only the handoff file, `update_plan`, read-only git, and `cat` or `sed -n N,Mp` on files inside the project. In both, reads and git are capped at 10 once locked |
+| Approved without asking | the handoff write and read-only git | the same, through `PermissionRequest` |
+| Limit hit before the handoff | `StopFailure` | no such event: `PostModelRequest` with `status: failed` and an error naming a rate or usage limit or 429, and only once the window is at or below the warn level |
+| Subagents | told to return; their tool calls are refused, except handing back; new ones refused | told to return at `SubagentStart`; new ones (`spawn_agent`) refused. The hooks do not say which call comes from a subagent, so a subagent's calls count toward the parent's grace calls and are locked like the parent's |
+| Settings | plugin settings | `$CODEX_HOME/auto-pause.json` (`~/.codex/auto-pause.json` by default), same names. A file that is not a JSON object turns the plugin off with an error naming the file |
+| Status and release | `/auto-pause-status`, `/auto-pause-status release` | type `auto-pause status` or `auto-pause release` as a message; the hook answers and the model never sees it |
+| Handoff folder in the skill | substituted into the skill | named at session start and after `facts.sh` runs |
+| Context-size handoff | `context_handoff_at_percent` | not available |
+| Trust | none extra | trust the hooks in `/hooks`, again after every update. Session start says "auto-pause active"; silence means the hooks are not trusted |
+| Needs | Claude Code 2.1.299 | Node 22.18 or newer; an older Node shows a message and the plugin is off |
+
+Both tools write handoffs to the same `handoff_dir`, and both look in that folder for a newer handoff when one is resumed, so keep the setting the same in both. The resume prompt and the handoff format are the same, so either tool can resume the other's note.
+
+In Codex, an error in the plugin shows as "auto-pause error: ..." and lets the tool call through, so a bug never blocks you. One exception: if another hook holds the session's state for over 22 seconds (the hook's time limit is 30), a tool call in a locked session is still refused, judged from the last saved state.
+
+The Codex lock is a guardrail, not a guarantee. OpenAI says tool hooks are not a complete enforcement boundary: a call Codex does not pass through `PreToolUse` is not seen.
+
 ## Leftovers after uninstall
 
-Besides the `.handoffs` folder, the plugin adds a `/.handoffs/` line to `.git/info/exclude` in each project it paused in (open it with any text editor to remove it). Claude Code may also keep the old plugin files and a small state file (calibration and the latest resume prompts) under `~/.claude/plugins/`; they do nothing once the plugin is gone.
+Besides the `.handoffs` folder, the plugin adds a `/.handoffs/` line to `.git/info/exclude` in each project it paused in (open it with any text editor to remove it). Claude Code may also keep the old plugin files and a small state file (calibration and the latest resume prompts) under `~/.claude/plugins/`; they do nothing once the plugin is gone. In Codex, the plugin's copy is under `$CODEX_HOME/plugins/cache/`, its session state in its data folder, and settings in `$CODEX_HOME/auto-pause.json`.
 
 ## Security
 
 - While pausing, the plugin approves two things without asking you: writing the handoff file it named, and read-only git (`status`, `diff`, `log`, `show`, `rev-parse`, `branch`) on paths inside the project. It approves no git at all in a repo whose own `.git/config` sets programs for git to run, and no handoff folder that is a link out of the project.
 - The handoff and its session facts are checked for common secret formats, which are refused or replaced with `[redacted]`. The check cannot catch everything, so read a handoff before you paste it anywhere outside your machine.
-- Like any Claude Code plugin, this one runs with your user account's permissions. Claude Code does not update plugins from marketplaces like this one on its own (auto-update is off by default for them), so new code arrives only when you run the update commands. To read every change first, install from your own copy of this repository (`claude plugin marketplace add /path/to/your/clone`) and update that copy when you are ready.
+- Like any Claude Code plugin, this one runs with your user account's permissions. Claude Code does not update plugins from marketplaces like this one on its own (auto-update is off by default for them), so new code arrives only when you run the update commands. To read every change first, install from your own copy of this repository (`claude plugin marketplace add /path/to/your/clone`) and update that copy when you are ready. Codex installs from a folder the same way, and copies the whole folder into its cache, including files git does not track, so install from a clean copy.

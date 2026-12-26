@@ -32,13 +32,34 @@ export async function resumeCheck(io: Io, dir: string, was: Snap, file: string, 
     if (!moved && !gone.length && !added.length && was.diff !== now.diff) changes.push('the same files are uncommitted, but their contents changed (`git diff`)')
   } else if (was.count !== now.count) changes.push(`${was.count} files were uncommitted, ${now.count} are now`)
   else if (!moved && was.diff !== now.diff) changes.push('the uncommitted contents changed (`git diff`)')
-  // An older prompt pasted by mistake: the store knows the newest auto-pause handoff for this project. Names start with a timestamp, so they sort by time.
-  const last = (await io.get(`last:${root}`).catch(() => undefined)) as { path?: string } | undefined
-  const base = (p: string) => p.split('/').pop()!
-  if (last?.path && last.path !== file && base(last.path) > base(file) && (await io.exists(last.path))) changes.push(`a newer handoff exists for this project: ${last.path}. Ask the user which one to resume from`)
+  // An older prompt pasted by mistake: the handoff folder holds a newer one, written by either tool.
+  const newer = await newerHandoff(io, dir, file, root)
+  if (newer) changes.push(`a newer handoff exists for this project: ${newer}. Ask the user which one to resume from`)
   return changes.length
     ? `auto-pause resume check: the project has CHANGED since this handoff was written:\n${changes.map(c => `- ${c}`).join('\n')}\nTell the user what changed before editing, and trust the repo over the handoff where they disagree.`
     : `auto-pause resume check: the repo matches this handoff's snapshot (HEAD ${now.head}, same uncommitted files and contents). Its "Repo state" is current.`
+}
+
+// The newest handoff in the folder that is newer than `file`, as an absolute path. Every adapter names handoffs
+// `<YYYY-MM-DDTHHMM>-<tag>[-<session>][-facts][-N].md` (prepare, writeFallback), so the leading minute orders them
+// whichever tool wrote them; the tag after it differs (auto-pause, context) and must not decide. Only a later minute
+// counts: the file's own -facts duplicates carry its minute, so they are never named as newer.
+// Handoffs are excluded from git, so they are untracked (-o lists ignored files too: no --exclude-standard).
+async function newerHandoff(io: Io, dir: string, file: string, root: string): Promise<string | undefined> {
+  const base = (p: string) => p.split('/').pop()!
+  const minute = (name: string) => /^\d{4}-\d{2}-\d{2}T\d{4}(?=-)/.exec(name)?.[0]
+  const at = minute(base(file))
+  if (!at) return
+  const listed = await io.git(['-c', 'core.quotePath=false', 'ls-files', '-o', '--full-name', '--', `:(top)${dir}/*.md`])
+  let best: { name: string; path: string } | undefined
+  for (const rel of listed.split('\n').map(l => l.trim()).filter(Boolean)) {
+    const name = base(rel)
+    const m = minute(name)
+    // Only files directly in the folder: the pathspec's * also crosses `/`.
+    if (rel !== `${dir}/${name}` || !m || m <= at) continue
+    if (!best || name > best.name) best = { name, path: `${root}/${rel}` }
+  }
+  return best?.path
 }
 
 // stat without resolve sees a link even when it leads nowhere, which exists() would call absent.

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { applyReadings, expirePause, gate, handoffWritten, isActive, isHandoffFile, takeNotices, turnEnd } from '../core/engine.ts'
+import { SUBAGENT_STOP, applyReadings, expirePause, gate, handoffRead, handoffWritten, isActive, isAbs, isHandoffFile, limitHit, release, statusText, takeNotices, turnEnd } from '../core/engine.ts'
 import type { Reading, Session } from '../core/engine.ts'
 import { isSafeShell } from '../core/shell.ts'
 import { canon, classify, patchPaths, patchTarget } from './calls.ts'
@@ -26,6 +26,11 @@ const MAX_EDITED = 200
 const CLAUDE_READS = '(Read, Grep, Glob, read-only git without pipes or quotes; use Read, not cat)'
 const CODEX_READS = '(cat or sed -n on files inside the project, read-only git without pipes or quotes, update_plan)'
 const USAGE_EVENTS = new Set(['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'])
+// Typed by the user and answered by the hook; the model never sees them. Only a prompt can release, so the model cannot.
+const STATUS = 'auto-pause status'
+const RELEASE = 'auto-pause release'
+// A model request that failed on the plan limit (PostModelRequest `error`).
+const LIMIT_ERROR = /rate.?limit|usage.?limit|429/i
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 const text = (v: unknown, what: string) => {
@@ -72,6 +77,46 @@ async function postToolUse(s: Session, extra: Extra, ev: Event): Promise<string[
   return [...takeNotices(s), ...out]
 }
 
+// Handoff files a prompt names (a pasted resume prompt): each `<dir>/….md` that exists, as written.
+// Paths may hold spaces (the project root), so each start of a word before the match is tried, longest first.
+async function namedHandoffs(s: Session, text: string): Promise<string[]> {
+  const esc = s.cfg.dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const found: string[] = []
+  for (const line of text.split('\n')) {
+    for (const m of line.matchAll(new RegExp(`${esc}/[^\\s/\`'"]+\\.md(?![\\w-]|\\.\\w)`, 'g'))) {
+      const end = m.index + m[0].length
+      for (let i = 0; i <= m.index; i++) {
+        if (i > 0 && !/[\s`'"(]/.test(line[i - 1]!)) continue
+        const file = line.slice(i, end)
+        if (!isHandoffFile(s.cfg, file) || (i < m.index && !isAbs(file))) continue
+        if ((await s.io.stat(file, true))?.kind === 'file') {
+          if (!found.includes(file)) found.push(file)
+          break
+        }
+      }
+    }
+  }
+  return found
+}
+
+// A typed command is answered here and blocked, so it never reaches the model and is not kept as a user prompt.
+async function userPrompt(s: Session, extra: Extra, prompt: unknown, sim: number | undefined): Promise<Out> {
+  if (typeof prompt !== 'string') return context('UserPromptSubmit', takeNotices(s))
+  const typed = prompt.trim()
+  if (typed === STATUS) return { decision: 'block', reason: await statusText(s, { state: sim !== undefined ? ` (simulated ${sim}% left)` : '' }) }
+  if (typed === RELEASE) {
+    const released = await release(s)
+    return { decision: 'block', reason: released ? 'Gate released by you (logged as an override). Codex can use every tool again this window.' : 'Nothing to release.' }
+  }
+  extra.userTexts = [...extra.userTexts, prompt.slice(0, MAX_PROMPT_CHARS)].slice(-MAX_PROMPTS)
+  const checks: string[] = []
+  for (const file of await namedHandoffs(s, prompt)) {
+    const check = await handoffRead(s, file)
+    if (check) checks.push(check)
+  }
+  return context('UserPromptSubmit', [...takeNotices(s), ...checks])
+}
+
 async function handle(ev: Event, env: Env): Promise<Out> {
   const name = text(ev.hook_event_name, 'hook_event_name')
   const id = text(ev.session_id, 'session_id')
@@ -96,8 +141,15 @@ async function handle(ev: Event, env: Env): Promise<Out> {
           hookSpecificOutput: { hookEventName: name, additionalContext: `auto-pause is on: near the usage limit it pauses the session and asks for a handoff in ${cfg.dir}/ at the project root. A file there named in a prompt is a handoff to resume from.` },
         }
       case 'UserPromptSubmit':
-        if (typeof ev.prompt === 'string') extra.userTexts = [...extra.userTexts, ev.prompt.slice(0, MAX_PROMPT_CHARS)].slice(-MAX_PROMPTS)
-        return context(name, takeNotices(s))
+        return userPrompt(s, extra, ev.prompt, sim)
+      case 'SubagentStart':
+        // A subagent cannot be stopped from here; it is told to hand back at once.
+        await expirePause(s)
+        return isActive(state) ? context(name, [SUBAGENT_STOP]) : {}
+      case 'PostModelRequest':
+        // limitHit acts only on a window already at or below the warn level, so a 429 at low usage writes nothing.
+        if (ev.status === 'failed' && typeof ev.error === 'string' && LIMIT_ERROR.test(ev.error)) await limitHit(s)
+        return {}
       case 'PreToolUse': {
         await expirePause(s)
         if (!isActive(state)) return {} // the gate lets everything through; skip classifying

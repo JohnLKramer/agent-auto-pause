@@ -1,5 +1,5 @@
 // Everything core/ needs from the outside. An adapter (Claude in-process, Codex per hook) implements it.
-// git, exists, read, write and stat absorb their own failures, as their return types say; get, set and now may reject.
+// git, exists, read, write and stat absorb their own failures, as their return types say; get, set, now and notify may reject.
 export type Stat = { kind: string; isLink?: boolean; realPath?: string }
 export type Io = {
   git(args: string[]): Promise<string> // trimmed stdout, '' on failure

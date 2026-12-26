@@ -2,7 +2,7 @@ import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 import { config } from '../core/config.ts'
 import type { Kind } from '../core/config.ts'
 import { SUBAGENT_STOP, applyReadings, expirePause, gate, handoffRead, handoffWritten, isActive, isPauseFile, limitHit, newState, release, statusText, takeNotices, turnEnd } from '../core/engine.ts'
-import type { Reading, Session, State } from '../core/engine.ts'
+import type { Reading, Session, State, Wording } from '../core/engine.ts'
 import type { RawFacts } from '../core/facts.ts'
 import { resumePrompt, todoList, usage } from '../core/handoff.ts'
 import type { Io } from '../core/io.ts'
@@ -20,6 +20,14 @@ const LABEL: Record<Kind, string> = { five_hour: '5-hour', seven_day: '7-day' }
 const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'TodoWrite'])
 const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit'])
 const AGENT_TOOLS = new Set(['Agent', 'Task'])
+// Claude's names in the engine's text.
+const WORDS: Wording = {
+  agent: 'Claude',
+  status: '/auto-pause-status',
+  reads: '(Read, Grep, Glob, read-only git without pipes or quotes; use Read, not cat)',
+  edit: 'Edit',
+  noUsage: "No usage data yet. It arrives with Claude's first reply on a Pro or Max plan; API keys and Team or Enterprise seats never send it, so the plugin stays idle.",
+}
 
 let cfg = config({})
 
@@ -110,7 +118,7 @@ async function facts($: $): Promise<RawFacts> {
 async function session($: $): Promise<Session> {
   return {
     io: io($), cfg, state, id: storeKey?.slice('session:'.length) ?? '', cwd: await $.session.cwd(), facts: () => facts($),
-    simulated: simulated !== undefined,
+    simulated: simulated !== undefined, words: WORDS,
     // A usage handoff on disk answers an open context ask too: the session is ending either way.
     onHandoff: () => { if (ctx.last !== undefined) ctx.done = true },
   }

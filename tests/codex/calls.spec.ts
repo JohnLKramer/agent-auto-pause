@@ -20,7 +20,7 @@ function pausing() {
   const state = newState()
   state.phase = 'gated'
   state.pause = { kind: 'five_hour', usedAtNotice: 96, calls: 5, root, path, prompt: 'p', notice: 'n', stopBlocked: false }
-  const s: Session = { io: nodeIo(root, join(base, 'data'), []), cfg: config({}), state, id: 's', cwd: root, facts: async () => ({ userTexts: [], editedPaths: [], todos: [] }), simulated: false }
+  const s: Session = { io: nodeIo(root, join(base, 'data'), []), cfg: config({}), state, id: 's', cwd: root, facts: async () => ({ userTexts: [], editedPaths: [], todos: [] }), simulated: false, words: { agent: 'Codex', status: 'auto-pause status', reads: '', edit: 'apply_patch', noUsage: '' } }
   return { s, root, base, path }
 }
 

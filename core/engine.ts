@@ -7,7 +7,7 @@ import { inside, prepare, resumeCheck, snapshot, taken } from './repo.ts'
 
 // Watches the 5-hour and 7-day usage windows, warns, then pauses the session at a
 // safe point: a notice on a tool result, a short grace, then a gate on non-handoff
-// tools, one Stop block, and validation of the handoff when Claude writes it.
+// tools, one Stop block, and validation of the handoff when the agent writes it.
 // Every piece of session state lives in `State`, so an adapter can keep it in memory or load it per event.
 
 export type Phase = 'normal' | 'warned' | 'pausing' | 'gated' | 'paused'
@@ -28,7 +28,15 @@ export type State = {
 export const newState = (): State => ({ phase: 'normal', hasData: false, windows: {}, checked: [] })
 // `simulated`: readings are dev-simulated, so outcomes stay out of the calibration.
 // `onHandoff`: called when a pause ends with its handoff on disk (the Claude adapter's context ask counts as answered).
-export type Session = { io: Io; cfg: Config; state: State; id: string; cwd: string; facts(): Promise<RawFacts>; simulated: boolean; onHandoff?: () => void }
+// `words`: what the adapter's agent, tools and commands are called in text the user or the model reads.
+export type Session = { io: Io; cfg: Config; state: State; id: string; cwd: string; facts(): Promise<RawFacts>; simulated: boolean; words: Wording; onHandoff?: () => void }
+export type Wording = {
+  agent: string // who writes the handoff: 'Claude'
+  status: string // how the user asks for the status: '/auto-pause-status'
+  reads: string // the reads the gate allows, in parentheses
+  edit: string // the tool that changes a file
+  noUsage: string // the status line while no usage reading has arrived, saying where it comes from
+}
 
 const MAX_RESCUES = 10 // reads and git while gated: enough for an accurate handoff, not a way to keep working
 const MAX_FIXES = 3
@@ -128,7 +136,7 @@ export function gate(s: Session, call: 'handoff' | 'agent' | 'rescue' | 'other')
   if (state.phase === 'pausing' && pause.calls >= cfg.gateCalls) state.phase = 'gated'
   if (state.phase === 'gated' && (call !== 'rescue' || (pause.rescues = (pause.rescues ?? 0) + 1) > MAX_RESCUES)) {
     // The notice already names the plugin, the skill and the path.
-    return `AUTO-PAUSE gate: only the handoff is allowed now, plus a few reads (Read, Grep, Glob, read-only git without pipes or quotes; use Read, not cat).\n${pause.notice}`
+    return `AUTO-PAUSE gate: only the handoff is allowed now, plus a few reads ${s.words.reads}.\n${pause.notice}`
   }
   pause.calls++
 }
@@ -166,7 +174,7 @@ export async function handoffWritten(s: Session, file: string): Promise<{ contex
     await finishPause(s, 'released')
     return { context: [`AUTO-PAUSE: the handoff still has problems (${problems.join(' ')}) The gate is open anyway. End your turn now with the handoff path, the "Next session" line, and the resume prompt in a \`\`\`text block.`] }
   } else if (problems.length) {
-    return { context: [`AUTO-PAUSE: the handoff needs fixes. Make them all in one Edit:\n${problems.map(p => `- ${p}`).join('\n')}`] }
+    return { context: [`AUTO-PAUSE: the handoff needs fixes. Make them all in one ${s.words.edit}:\n${problems.map(p => `- ${p}`).join('\n')}`] }
   }
   return { context: [] }
 }
@@ -182,14 +190,14 @@ export async function handoffRead(s: Session, file: string): Promise<string | un
   if (was) return resumeCheck(io, cfg.dir, was, abs, root)
 }
 
-// If Claude ends the turn before the handoff, send it back once (the block reason).
+// If the agent ends the turn before the handoff, send it back once (the block reason).
 // A second end without a valid handoff gets the facts-only one, so the turn can always end.
 export async function turnEnd(s: Session): Promise<string | undefined> {
   const { state } = s
   const pause = state.pause
   if (!isActive(state) || !pause) return
   if (pause.stopBlocked) {
-    await writeFallback(s, 'Claude ended its turn twice without a valid handoff.').catch(() => {})
+    await writeFallback(s, `${s.words.agent} ended its turn twice without a valid handoff.`).catch(() => {})
     return
   }
   pause.stopBlocked = true
@@ -253,7 +261,7 @@ async function appendFacts(s: Session, file: string, text: string, root: string)
   await s.io.write(file, `${text.split(FACTS)[0]!.trimEnd()}\n\n${lines.join('\n')}\n`)
 }
 
-// A facts-only handoff the mod writes itself when Claude could not write a checked one
+// A facts-only handoff the mod writes itself when the agent could not write a checked one
 // (MohammadMD1383's StopFailure snapshot). No model turn, so it works at the limit too.
 async function writeFallback(s: Session, why: string) {
   const { state, cfg, io } = s
@@ -285,7 +293,7 @@ async function writeFallback(s: Session, why: string) {
   const text = [
     '# Handoff: facts only (written by auto-pause)',
     '',
-    `${why} This file holds only what the plugin could read without a model call.${partial ? ' A partial handoff from Claude sits beside it, without "-facts".' : ''}`,
+    `${why} This file holds only what the plugin could read without a model call.${partial ? ` A partial handoff from ${s.words.agent} sits beside it, without "-facts".` : ''}`,
     '',
     '```text', pause.prompt, '```',
     '',
@@ -305,10 +313,10 @@ async function writeFallback(s: Session, why: string) {
   if (wrote) addChecked(state, pause.path)
   await finishPause(s, 'fallback')
   // Toasts do not render in Desktop (Phase 0); a native notification does.
-  await io.notify(wrote ? `Facts-only handoff written: ${pause.path}. /auto-pause-status shows the resume prompt.` : `Could not write the facts-only handoff to ${pause.path}. The tools are unblocked.`).catch(() => undefined)
+  await io.notify(wrote ? `Facts-only handoff written: ${pause.path}. ${s.words.status} shows the resume prompt.` : `Could not write the facts-only handoff to ${pause.path}. The tools are unblocked.`).catch(() => undefined)
 }
 
-// /auto-pause-status. `more.state` follows the phase on the first line; `more.settings` go after the gate line.
+// The status command. `more.state` follows the phase on the first line; `more.settings` go after the gate line.
 export async function statusText(s: Session, more: { state?: string; settings?: string[] } = {}): Promise<string> {
   const { state, cfg, io } = s
   const { phase, pause } = state
@@ -319,12 +327,12 @@ export async function statusText(s: Session, more: { state?: string; settings?: 
   const log = ((await io.get('calibration')) as Calibration[] | undefined) ?? []
   const lines = [`State: ${phase}${more.state ?? ''}`]
   for (const w of Object.values(state.windows)) lines.push(`${usage(w.label, w.used, w.resetsAt)}`)
-  if (!state.hasData) lines.push("No usage data yet. It arrives with Claude's first reply on a Pro or Max plan; API keys and Team or Enterprise seats never send it, so the plugin stays idle.")
+  if (!state.hasData) lines.push(s.words.noUsage)
   lines.push(`Thresholds: warn at ${cfg.warn.five_hour}% left, pause at ${cfg.pause.five_hour}% left (weekly ${cfg.warn.seven_day}/${cfg.pause.seven_day}).`)
   lines.push(`Gate after ${cfg.gateCalls} tool calls or ${cfg.gatePoints} points. Handoff folder ${cfg.dir}. Word budget ${cfg.words}.`)
   lines.push(...(more.settings ?? []), ...cfg.notes)
   if (last) lines.push('', `Latest handoff for ${root} (${last.at}): ${last.path}`, 'Resume prompt:', '```text', last.prompt, '```')
-  else if (phase === 'normal') lines.push('', 'Nothing to do yet. When usage reaches the pause point, Claude writes a handoff and this shows its resume prompt.')
+  else if (phase === 'normal') lines.push('', `Nothing to do yet. When usage reaches the pause point, ${s.words.agent} writes a handoff and this shows its resume prompt.`)
   if (log.length) {
     // Only checked handoffs measure what a handoff costs; the rest are counted as outcomes.
     const costs = log.filter(c => (c.outcome ?? 'verified') === 'verified').map(c => c.usedAtDone - c.usedAtNotice).sort((a, b) => a - b)

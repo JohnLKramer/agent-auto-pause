@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
 import { nodeIo } from '../../codex/io.ts'
 import { loadSettings } from '../../codex/settings.ts'
-import { stateFile, withState } from '../../codex/store.ts'
+import { LOCK_WAIT_MS, LockTimeout, STALE_MS, readSaved, stateFile, withLock, withState } from '../../codex/store.ts'
 
 const run = promisify(execFile)
 const tmp = () => mkdtempSync(join(tmpdir(), 'auto-pause-store-'))
@@ -59,24 +59,51 @@ test('a session id that is not a plain name throws', async () => {
   await assert.rejects(withState(tmp(), '../x', async () => undefined), /session id/)
 })
 
-test('a lock older than 30 s is removed', async () => {
+test('a lock older than the stale age is removed; one only past the 30 s hook timeout is not', async () => {
+  assert.ok(STALE_MS > 30_000, `stale age ${STALE_MS} ms must exceed the 30 s hook timeout`)
   const dir = tmp()
   await withState(dir, 's1', async () => undefined)
   const lock = `${stateFile(dir, 's1')}.lock`
   mkdirSync(lock)
-  const old = new Date(Date.now() - 31_000)
+  const recent = new Date(Date.now() - 31_000)
+  utimesSync(lock, recent, recent)
+  await assert.rejects(withState(dir, 's1', async () => undefined, 200), LockTimeout)
+  assert.equal(existsSync(lock), true)
+  const old = new Date(Date.now() - STALE_MS - 1000)
   utimesSync(lock, old, old)
   assert.equal(await withState(dir, 's1', async state => state.phase), 'normal')
 })
 
-test('a held lock gives up after 5 s naming the file', { timeout: 15_000 }, async () => {
+test('a held lock gives up with LockTimeout naming the file; the default wait stays under the hook timeout', async () => {
+  assert.ok(LOCK_WAIT_MS >= 20_000 && LOCK_WAIT_MS <= 25_000, `wait ${LOCK_WAIT_MS} ms`)
   const dir = tmp()
   await withState(dir, 's1', async () => undefined)
   const lock = `${stateFile(dir, 's1')}.lock`
   mkdirSync(lock)
   const t = Date.now()
-  await assert.rejects(withState(dir, 's1', async () => undefined), (e: Error) => e.message.includes(lock))
-  assert.ok(Date.now() - t >= 4900)
+  await assert.rejects(withState(dir, 's1', async () => undefined, 300), (e: Error) => e instanceof LockTimeout && e.message.includes(lock))
+  assert.ok(Date.now() - t >= 290)
+})
+
+test('a holder whose lock was taken over does not remove the new holder\'s lock', async () => {
+  const dir = tmp()
+  const lock = `${stateFile(dir, 's1')}.lock`
+  await withLock(stateFile(dir, 's1'), async () => {
+    // Another process judged this lock stale, removed it and took its own.
+    rmSync(lock, { recursive: true })
+    mkdirSync(lock)
+  })
+  assert.equal(existsSync(lock), true)
+})
+
+test('readSaved reads the state without the lock', async () => {
+  const dir = tmp()
+  assert.equal(readSaved(dir, 's1'), undefined)
+  await withState(dir, 's1', async state => { state.phase = 'gated' })
+  mkdirSync(`${stateFile(dir, 's1')}.lock`)
+  assert.equal(readSaved(dir, 's1')?.state.phase, 'gated')
+  writeFileSync(stateFile(dir, 's1'), '{"state":')
+  assert.throws(() => readSaved(dir, 's1'), (e: Error) => e.message.includes(stateFile(dir, 's1')))
 })
 
 test('corrupt settings file throws naming the file', () => {

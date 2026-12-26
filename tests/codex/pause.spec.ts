@@ -255,3 +255,58 @@ test('AUTO_PAUSE_SIMULATE_PERCENT_LEFT overrides the 5-hour reading', async () =
   bad.env.AUTO_PAUSE_SIMULATE_PERCENT_LEFT = 'lots'
   assert.match((await prompt(bad, 'go')).systemMessage, /AUTO_PAUSE_SIMULATE_PERCENT_LEFT/)
 })
+
+// Hook bugs never block a tool, but a busy lock must not open the gate either: PreToolUse falls back to the saved file.
+test('lock held past the wait: a locked session still denies other calls; the handoff, a corrupt file and an idle session pass', { timeout: 120_000 }, async () => {
+  const hold = (w: World) => mkdirSync(join(w.data, 'sessions', `${w.session}.json.lock`))
+  const gated = world()
+  await lock(gated)
+  const handoffWorld = world()
+  const { path } = await lock(handoffWorld)
+  const corrupt = world()
+  await lock(corrupt)
+  writeFileSync(join(corrupt.data, 'sessions', `${corrupt.session}.json`), '{"state":')
+  const idle = world()
+  idle.at(50)
+  await prompt(idle, 'hello')
+  for (const w of [gated, handoffWorld, corrupt, idle]) hold(w)
+  const t = Date.now()
+  const [rm, patch, bad, calm] = await Promise.all([
+    pre(gated, 'Bash', { command: 'rm -rf src' }),
+    pre(handoffWorld, 'apply_patch', { command: addFile(path) }),
+    pre(corrupt, 'Bash', npm),
+    pre(idle, 'Bash', npm),
+  ])
+  assert.ok(Date.now() - t >= 20_000, 'gave up before 20 s')
+  assert.equal(denied(rm), true, JSON.stringify(rm))
+  assert.match(rm.hookSpecificOutput.permissionDecisionReason, /auto-pause is busy.*retry/i)
+  assert.equal(denied(patch), false, JSON.stringify(patch))
+  assert.equal(denied(bad), false, JSON.stringify(bad))
+  assert.match(bad.systemMessage, /^auto-pause error: /)
+  assert.equal(denied(calm), false, JSON.stringify(calm))
+})
+
+test('Codex users see Codex wording, never Claude\'s', async () => {
+  const w = world()
+  const status = (await prompt(w, 'auto-pause status')).reason
+  assert.doesNotMatch(status, /Claude|Pro or Max/)
+  assert.match(status, /session log/)
+  assert.match(status, /inactive/)
+  assert.match(status, /Nothing to do yet/)
+
+  const f = world()
+  const { path, resume } = await lock(f)
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, handoff(resume, f.git('rev-parse', '--short', 'HEAD')).replace(/## Next steps\n1\. Finish src\/a\.ts\.\n/, ''))
+  const fixes = ctx(await post(f, 'apply_patch', { command: addFile(path) }))
+  assert.match(fixes, /in one apply_patch/)
+  await stop(f)
+  const second = await stop(f, true)
+  assert.match(second.systemMessage, /Facts-only handoff written: .*\. `auto-pause status` shows the resume prompt/)
+  assert.doesNotMatch(second.systemMessage, /\/auto-pause-status/)
+  const facts = path.replace(/\.md$/, '-facts.md')
+  const text = readFileSync(facts, 'utf8')
+  assert.match(text, /Codex ended its turn twice/)
+  assert.match(text, /A partial handoff from Codex sits beside it/)
+  assert.doesNotMatch(text, /Claude/)
+})

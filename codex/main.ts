@@ -2,12 +2,12 @@ import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { SUBAGENT_STOP, applyReadings, expirePause, gate, handoffRead, handoffWritten, isActive, isAbs, isHandoffFile, limitHit, release, statusText, takeNotices, turnEnd } from '../core/engine.ts'
-import type { Reading, Session } from '../core/engine.ts'
+import type { Reading, Session, State, Wording } from '../core/engine.ts'
 import { isSafeShell } from '../core/shell.ts'
 import { canon, classify, patchPaths, patchTarget } from './calls.ts'
 import { nodeIo } from './io.ts'
 import { loadSettings } from './settings.ts'
-import { withState } from './store.ts'
+import { LockTimeout, readSaved, withState } from './store.ts'
 import type { Extra } from './store.ts'
 import { readUsage } from './usage.ts'
 
@@ -22,9 +22,16 @@ type Env = Record<string, string | undefined>
 const MAX_PROMPTS = 3
 const MAX_PROMPT_CHARS = 20_000 // session facts keep 400; the rest would only slow every locked load
 const MAX_EDITED = 200
-// The gate's list of allowed reads names Claude's tools; Codex reads with the shell.
-const CLAUDE_READS = '(Read, Grep, Glob, read-only git without pipes or quotes; use Read, not cat)'
-const CODEX_READS = '(cat or sed -n on files inside the project, read-only git without pipes or quotes, update_plan)'
+// Codex's names in the engine's text. Codex reads with the shell and edits with apply_patch.
+const WORDS: Wording = {
+  agent: 'Codex',
+  status: '`auto-pause status`',
+  reads: '(cat or sed -n on files inside the project, read-only git without pipes or quotes, update_plan)',
+  edit: 'apply_patch',
+  noUsage: 'No usage data yet. It comes from the Codex session log after the first reply; if it never appears there (an API key, or a log format Codex changed), auto-pause stays inactive.',
+}
+// PreToolUse while another hook holds the state lock past the wait: the saved state says the session is locked.
+const BUSY = 'AUTO-PAUSE: auto-pause is busy checking the handoff, so it cannot let this call through yet. Retry in a moment; while pausing only the handoff and a few reads run.'
 const USAGE_EVENTS = new Set(['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'])
 // Typed by the user and answered by the hook; the model never sees them. Only a prompt can release, so the model cannot.
 const STATUS = 'auto-pause status'
@@ -117,6 +124,16 @@ async function userPrompt(s: Session, extra: Extra, prompt: unknown, sim: number
   return context('UserPromptSubmit', [...takeNotices(s), ...checks])
 }
 
+// PreToolUse could not get the state lock (a handoff check or a facts-only write holds it). The saved file is
+// whole (writeAtomic), so it decides: a locked session still denies all but the handoff and reads. Nothing is
+// saved, so rescues are not counted. A damaged file throws (fails open) like any other hook error.
+async function busyPreToolUse(ev: Event, e: LockTimeout, saved: ReturnType<typeof readSaved>, session: (state: State, extra: Extra) => Session): Promise<Out> {
+  if (!saved || !isActive(saved.state)) return { systemMessage: `auto-pause error: ${e.message}` }
+  const call = await classify(ev.tool_name, ev.tool_input, session(saved.state, saved.extra))
+  if (call !== 'other' && call !== 'agent') return { systemMessage: `auto-pause error: ${e.message}` }
+  return { systemMessage: `auto-pause error: ${e.message}`, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: BUSY } }
+}
+
 async function handle(ev: Event, env: Env): Promise<Out> {
   const name = text(ev.hook_event_name, 'hook_event_name')
   const id = text(ev.session_id, 'session_id')
@@ -127,11 +144,12 @@ async function handle(ev: Event, env: Env): Promise<Out> {
   const sim = simulation(env)
   const usage = USAGE_EVENTS.has(name) ? usageNow(ev.transcript_path, sim) : undefined
   const notices: string[] = []
+  const session = (state: State, extra: Extra): Session => ({
+    io: nodeIo(cwd, dataDir, notices), cfg, state, id, cwd, simulated: sim !== undefined, words: WORDS,
+    facts: async () => ({ userTexts: [...extra.userTexts], editedPaths: [...extra.editedPaths], todos: [...extra.todos] }),
+  })
   const out = await withState(dataDir, id, async (state, extra): Promise<Out> => {
-    const s: Session = {
-      io: nodeIo(cwd, dataDir, notices), cfg, state, id, cwd, simulated: sim !== undefined,
-      facts: async () => ({ userTexts: [...extra.userTexts], editedPaths: [...extra.editedPaths], todos: [...extra.todos] }),
-    }
+    const s = session(state, extra)
     if (usage?.readings.length) await applyReadings(s, usage.readings)
     switch (name) {
       case 'SessionStart':
@@ -154,7 +172,7 @@ async function handle(ev: Event, env: Env): Promise<Out> {
         await expirePause(s)
         if (!isActive(state)) return {} // the gate lets everything through; skip classifying
         const deny = gate(s, await classify(ev.tool_name, ev.tool_input, s))
-        return deny === undefined ? {} : { hookSpecificOutput: { hookEventName: name, permissionDecision: 'deny', permissionDecisionReason: deny.replace(CLAUDE_READS, CODEX_READS) } }
+        return deny === undefined ? {} : { hookSpecificOutput: { hookEventName: name, permissionDecision: 'deny', permissionDecisionReason: deny } }
       }
       case 'PermissionRequest': {
         // Only the handoff and read-only git skip the prompt, as in Claude: never through a folder that leads
@@ -182,6 +200,9 @@ async function handle(ev: Event, env: Env): Promise<Out> {
       default:
         return {}
     }
+  }).catch(async (e: unknown) => {
+    if (name !== 'PreToolUse' || !(e instanceof LockTimeout)) throw e
+    return busyPreToolUse(ev, e, readSaved(dataDir, id), session)
   })
   // notify() messages (a facts-only handoff written, or why not) go to the user.
   if (notices.length) out.systemMessage = [out.systemMessage, ...notices].filter(Boolean).join('\n')

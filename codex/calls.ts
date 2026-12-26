@@ -1,4 +1,4 @@
-import { realpath } from 'node:fs/promises'
+import { lstat, realpath } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { isAbs, isPauseFile } from '../core/engine.ts'
 import type { Session } from '../core/engine.ts'
@@ -45,28 +45,23 @@ export async function canon(p: string): Promise<string> {
   }
 }
 
-// Is p, as Codex would write it from cwd, the pause's own file? Both readings must land on it: `..` taken as
-// written (resolve) and `..` taken by the file system after links (a/link/.. is link's real parent). Each is compared
-// once every link is followed, since Codex's cwd may reach the project through a link that git's root does not.
+// Is p, as Codex would write it from cwd, the pause's own file? `..` may only lead a relative path (Codex in a repo
+// subfolder): anywhere later, a missing folder before it leaves the rest to be read as text, while a link after it can
+// take the write anywhere. Both readings of the leading `..` must land on the file: as written (resolve) and as the
+// file system takes it after links (from cwd's real folder). Each is compared once every link is followed, since
+// Codex's cwd may reach the project through a link that git's root does not. The file itself must not be a link,
+// even a dangling one, or the write would follow it.
 async function isPauseTarget(s: Session, p: string): Promise<boolean> {
   const want = s.state.pause?.path
   if (!want) return false
+  const ups = isAbs(p) ? '' : (/^(?:\.\.\/)+/.exec(p)?.[0] ?? '')
+  if (p.slice(ups.length).split('/').includes('..')) return false
+  if (await lstat(want).then(st => st.isSymbolicLink(), (e: NodeJS.ErrnoException) => e.code !== 'ENOENT')) return false
   const real = await canon(want)
-  const raw = isAbs(p) ? p : `${s.cwd}/${p}`
-  return (await canon(resolve(s.cwd, p))) === real && (await canonRaw(raw)) === real
-}
-
-// canon without normalizing `..` first: realpath of `a/link/..` follows the link, then goes up.
-async function canonRaw(p: string): Promise<string> {
-  const rest: string[] = []
-  for (let at = p; ; ) {
-    const real = await realpath(at).catch(() => undefined)
-    if (real !== undefined) return resolve(real, ...rest.reverse())
-    const cut = at.lastIndexOf('/')
-    if (cut <= 0) return resolve(p)
-    rest.push(at.slice(cut + 1))
-    at = at.slice(0, cut)
-  }
+  if ((await canon(resolve(s.cwd, p))) !== real) return false
+  if (isAbs(p)) return true
+  const cwd = await realpath(s.cwd).catch(() => undefined)
+  return cwd !== undefined && (await canon(resolve(cwd, p))) === real
 }
 
 // A patch path as an absolute path. The pause's own file is returned as the exact pause path, however it was spelled.

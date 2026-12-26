@@ -47,8 +47,9 @@ test('classify: the handoff patch, by absolute or relative path, and nothing mor
   const add = (p: string) => `*** Begin Patch\n*** Add File: ${p}\n+x\n*** End Patch\n`
   assert.equal(await classify('apply_patch', { command: add(path) }, s), 'handoff')
   assert.equal(await classify('apply_patch', { command: add('.handoffs/2026-12-26T1200-auto-pause.md') }, s), 'handoff')
-  // A `..` that still lands on the pause file is that file.
-  assert.equal(await classify('apply_patch', { command: add('src/../.handoffs/2026-12-26T1200-auto-pause.md') }, s), 'handoff')
+  // `..` is allowed only as leading segments of a relative path: anywhere else it is denied, even when it lands on the file.
+  assert.equal(await classify('apply_patch', { command: add('src/../.handoffs/2026-12-26T1200-auto-pause.md') }, s), 'other')
+  assert.equal(await classify('apply_patch', { command: add(`${root}/src/../.handoffs/2026-12-26T1200-auto-pause.md`) }, s), 'other')
   assert.equal(await classify('apply_patch', { command: add('../repo/.handoffs/2026-12-26T1200-auto-pause.md') }, s), 'handoff')
   assert.equal(await classify('apply_patch', { command: add('.handoffs/../src/a.md') }, s), 'other')
   assert.equal(await classify('apply_patch', { command: add('.handoffs/../.handoffs/another.md') }, s), 'other')
@@ -74,6 +75,31 @@ test('classify: Codex in a repo subfolder may patch ../.handoffs, but no link ma
   assert.equal(await classify('apply_patch', { command: add('link/../.handoffs/2026-12-26T1200-auto-pause.md') }, s), 'other')
   assert.equal(await classify('apply_patch', { command: add(`${root}/link/../.handoffs/2026-12-26T1200-auto-pause.md`) }, s), 'other')
   assert.equal(await classify('apply_patch', { command: add('../link/../.handoffs/2026-12-26T1200-auto-pause.md') }, sub), 'other')
+  // A missing folder first: nothing past it resolves, so the text reads as the root while link takes the write outside.
+  assert.equal(await classify('apply_patch', { command: add('nonexist/../link/../.handoffs/2026-12-26T1200-auto-pause.md') }, s), 'other')
+  assert.equal(await classify('apply_patch', { command: add('../nonexist/../link/../.handoffs/2026-12-26T1200-auto-pause.md') }, sub), 'other')
+})
+
+test('classify: leading .. still works when Codex reached the subfolder through a link', async () => {
+  const { s, root, base } = pausing()
+  const add = (p: string) => `*** Begin Patch\n*** Add File: ${p}\n+x\n*** End Patch\n`
+  symlinkSync(root, join(base, 'alias'))
+  assert.equal(await classify('apply_patch', { command: add('../.handoffs/2026-12-26T1200-auto-pause.md') }, { ...s, cwd: join(base, 'alias', 'src') }), 'handoff')
+  // cwd is a link to root/src from elsewhere: `..` as written is base/other, but the file system goes to root.
+  mkdirSync(join(base, 'other'))
+  symlinkSync(join(root, 'src'), join(base, 'other', 'src'))
+  assert.equal(await classify('apply_patch', { command: add('../.handoffs/2026-12-26T1200-auto-pause.md') }, { ...s, cwd: join(base, 'other', 'src') }), 'other')
+})
+
+test('classify: a pause file that is already a link, even a dangling one, is not the handoff', async () => {
+  const add = (p: string) => `*** Begin Patch\n*** Add File: ${p}\n+x\n*** End Patch\n`
+  for (const target of ['x', 'nowhere']) {
+    const { s, root, base, path } = pausing()
+    mkdirSync(join(root, '.handoffs'))
+    symlinkSync(join(base, target), path)
+    assert.equal(await classify('apply_patch', { command: add(path) }, s), 'other', target)
+    assert.equal(await classify('apply_patch', { command: add('.handoffs/2026-12-26T1200-auto-pause.md') }, s), 'other', target)
+  }
 })
 
 test('classify: agents, plans, reads and everything else', async () => {

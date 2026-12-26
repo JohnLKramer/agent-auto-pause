@@ -1,4 +1,10 @@
 import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
+import { config } from '../core/config.ts'
+import type { Kind } from '../core/config.ts'
+import { FACTS, dirtyPaths, fingerprint, flat, readSnap, resumePrompt, round, snapLine, stamp, todoList, usage, validate } from '../core/handoff.ts'
+import type { Snap } from '../core/handoff.ts'
+import { redact } from '../core/secrets.ts'
+import { isSafeShell } from '../core/shell.ts'
 
 // Watches the 5-hour and 7-day usage windows, warns, then pauses the session at a
 // safe point: a notice on a tool result, a short grace, then a gate on non-handoff
@@ -7,137 +13,17 @@ import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 
 type $ = EngineInterface
 type Phase = 'normal' | 'warned' | 'pausing' | 'gated' | 'paused'
-type Kind = 'five_hour' | 'seven_day'
 type Outcome = 'verified' | 'fallback' | 'released' | 'reset'
 type Calibration = { usedAtNotice: number; usedAtDone: number; outcome?: Outcome }
 
 const LABEL: Record<Kind, string> = { five_hour: '5-hour', seven_day: '7-day' }
-const REQUIRED = ['Goal', 'Status', 'Next steps', 'Repo state']
-// Adapted from handoff-now's redaction list (Apache-2.0, see NOTICE) plus common provider prefixes.
-const SECRETS = [
-  /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/, // through the body, so redaction takes it all
-  /sk-ant-[A-Za-z0-9_-]{20,}/,
-  /\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}/,
-  /\bgh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}/,
-  /\bAKIA[0-9A-Z]{16}\b/,
-  /\bxox[abprs]-[A-Za-z0-9-]{10,}/,
-  /\bAIza[0-9A-Za-z_-]{35}\b/,
-  /authorization\s*[:=]\s*(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}/i,
-  /\b[a-z][a-z0-9+.-]{1,20}:\/\/[^\s:@/]+:[^\s@/]+@/i, // any scheme://user:pass@
-  // NAME=value, NAME: value, "NAME": "value", env["NAME"] = value anywhere on a line (env, YAML, .mcp.json, code).
-  // The keyword (or SECRET_KEY, TOKEN_VALUE, PASSWORD_HASH) must end the name, so TOKEN_PATH=... passes. A `:` value must be quoted or hold a digit, so prose like
-  // "GITHUB_TOKEN: expired" passes. The name is read once and the lookahead checks it, which keeps it linear. `_PASS` does not match BYPASS.
-  /(?<![\w$])(?=[A-Z0-9_]*?(?:TOKEN|SECRET|PASSWORD|PASSWD|_PASS|API_KEY|PRIVATE_KEY)(?:_KEY|_VALUE|_HASH)?['"]?\]?[ \t]*[=:])[A-Z0-9_]+['"]?\]?[ \t]*(?:=[ \t]*['"]?(?!process\.env|os\.environ)(?![^\s'"]{0,200}\()|:[ \t]*['"]|:[ \t]*(?=[^\s'"]{0,200}\d)(?=[^\s'"]{0,200}[A-Za-z])(?![^\s'"]{0,200}\())[^\s'"$<{*]{8,}/,
-  /glpat-[A-Za-z0-9_-]{20,}/,
-  /\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}/,
-  /\beyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}/,
-  /_authToken\s*=\s*[^\s'"]{8,}/,
-  // Any case, name ending in the word: notion_token: "...", notionSecret = '...', "x-api-key": "...", ?api_key=...
-  // A value must be quoted, or (when the name has more than the bare word, or follows ? or & in a URL) hold a letter and
-  // a digit and no call, so prose like "token: expired" and code like `token = getToken2()` pass.
-  /(?<![\w$-])(?:[\w-]+?(?:token|secret|password|passwd|_pass|api[_-]?key|secret_access_key|private_key)['"]?\]?[ \t]*[:=][ \t]*(?:['"](?![<${*])[^\s'"]{8,}|(?=[^\s'"]{0,200}\d)(?=[^\s'"]{0,200}[A-Za-z])(?![^\s'"]{0,200}\()(?!process\.env|os\.environ)[^\s'"$<{]{8,})|(?:token|secret|password|passwd|api[_-]?key|secret_access_key|private_key)['"]?\]?[ \t]*[:=][ \t]*['"](?![<${*])[^\s'"]{8,}|(?<=[?&])(?:token|secret|password|api[_-]?key)=(?=[^\s&'"]{0,200}\d)[^\s&'"$<{]{8,})/i,
-]
-// Read-only git: what the handoff's Repo state needs (handoff-now's rule). An allowlist, not a
-// denylist: plain characters only (no quotes, braces, globs, $, pipes, redirects or line breaks),
-// so a flag cannot be spelled around the check. `--output`, `--ext-diff` and `--textconv` (and their
-// prefixes) would write files or run programs; `branch` only lists.
-const PLAIN = /^[\w ./:=@%+,~^-]+$/
-const isSafeGit = (cmd: string) => {
-  if (!PLAIN.test(cmd)) return false
-  const [bin, sub, ...args] = cmd.split(/\s+/)
-  if (bin !== 'git') return false
-  if (sub === 'branch') return args.every(a => ['--show-current', '-a', '-r', '-v', '-vv', '--list'].includes(a))
-  // --no-index and -O read files outside the repo.
-  // An absolute, ~ or .. path can lie outside the repo, where git silently does a no-index diff and prints any file.
-  return ['status', 'diff', 'log', 'show', 'rev-parse'].includes(sub ?? '') && !args.some(a => /^--(?:out|ext|text|no-index)|^-O|^[/~]|(?:^|\/)\.\.(?:\/|$)/.test(a))
-}
-// Claude chains these (`cd <root> && git status && git diff`); each part must pass on its own.
-// `cd` only into the project: another folder's .git/config could make `git status` run a program.
-const isSafeShell = (cmd: string, root?: string) => !/[\n\r]/.test(cmd) &&
-  cmd.split(/\s*(?:&&|;)\s*/).every(p => {
-    const cd = /^cd\s+(?:"([^"]*)"|'([^']*)'|(\S+))$/.exec(p)
-    // Bash would expand $, backticks and \ inside "..." and end '...' at a quote, so a root with those is refused for that quoting.
-    const quoted = !!root && (cd?.[1] !== undefined ? !/[$`"\\]/.test(root) : cd?.[2] !== undefined ? !root.includes("'") : PLAIN.test(root))
-    return cd ? quoted && (cd[1] ?? cd[2] ?? cd[3])!.replace(/\/+$/, '') === root : isSafeGit(p)
-  })
 const MAX_RESCUES = 10 // reads and git while gated: enough for an accurate handoff, not a way to keep working
 const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'TodoWrite'])
 const MAX_FIXES = 3
 const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit'])
 const AGENT_TOOLS = new Set(['Agent', 'Task'])
-// The mod appends this section after a handoff passes; validation ignores it.
-const FACTS = '## Session facts (added by auto-pause, read from the session)'
-// One line in the appended section that the mod reads back when a later session opens the handoff.
-const SNAP = 'Snapshot (auto-pause compares this with the repo when the handoff is read):'
-type Snap = { head: string; diff: string; count: number; files: string[] }
-// Not cryptography: a 53-bit fingerprint (cyrb53) that tells "same diff" from "different diff".
-const fingerprint = (s: string) => {
-  let a = 0xdeadbeef, b = 0x41c6ce57
-  for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677) }
-  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909)
-  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909)
-  return (4294967296 * (2097151 & b) + (a >>> 0)).toString(16)
-}
-const snapLine = (s: Snap) => `${SNAP} HEAD ${s.head} · diff ${s.diff} · files ${s.count} ${JSON.stringify(s.files)}`
-// Only from the appended section, and only a well-formed line: the head goes into a git argument.
-const readSnap = (text: string): Snap | undefined => {
-  const m = new RegExp(`^${esc(SNAP)} HEAD ([0-9a-f]{4,40}) · diff ([0-9a-f]{1,16}) · files (\\d+) (\\[.*\\])$`, 'm').exec(text.split(FACTS).slice(1).join(FACTS))
-  if (!m) return
-  try {
-    const files: unknown = JSON.parse(m[4]!)
-    return Array.isArray(files) && files.every(f => typeof f === 'string') ? { head: m[1]!, diff: m[2]!, count: Number(m[3]), files: files as string[] } : undefined
-  } catch { return }
-}
-const MAX_DIRTY = 15 // more uncommitted files than this is a bulk change; don't demand each by name
-
-const redact = (s: string) => SECRETS.reduce((t, re) => t.replace(new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g'), '[redacted]'), s)
-const flat = (s: string) => s.replace(/\s+/g, ' ').trim()
-// Paths from `git status --porcelain` (always repo-relative), handoffs and renames' old names left out.
-const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-// A path counts as named when it appears whole, or its file name does without a longer name around it (a.ts, not data.ts).
-// When another changed file has the same name (index.ts, src/index.ts, test/index.ts) only the whole path counts, and
-// not inside a longer one; `text` has the project root stripped so absolute mentions count too.
-const mentions = (text: string, f: string, dirty: string[] = []) => {
-  const name = f.split('/').pop()!
-  if (!dirty.some(o => o !== f && o.split('/').pop() === name)) return text.includes(f) || new RegExp(`(?:^|[^\\w.-])${esc(name)}(?![\\w-])`, 'm').test(text)
-  return new RegExp(`(?:^|[^\\w./-])(?:\\./)?${esc(f)}(?![\\w-])`, 'm').test(text)
-}
-// With core.quotePath=false git quotes only names holding a quote, backslash or control character, C-style.
-const unquote = (p: string) => /^".*"$/.test(p) ? p.slice(1, -1).replace(/\\(["\\tnr]|[0-7]{3})/g, (_, c: string) => ({ t: '\t', n: '\n', r: '\r' } as Record<string, string>)[c] ?? (c.length === 3 ? String.fromCharCode(parseInt(c, 8)) : c)) : p
-const dirtyPaths = (porcelain: string) =>
-  // git() trims output, so the first line may have lost its leading status space.
-  porcelain.split('\n').map(l => l.replace(/^[ MADRCUT?!]{1,2} /, '')).filter(Boolean).map(l => unquote(l.split(' -> ').pop()!).replace(/\/$/, ''))
-    .filter(f => f !== cfg.dir && !(f.startsWith(`${cfg.dir}/`) && f.endsWith('.md'))) // only handoffs: the folder may be one the user keeps files in
 
 let cfg = config({})
-
-function config(o: Record<string, unknown>) {
-  // A value that is missing, not a number, or out of range falls back to the default.
-  const notes: string[] = []
-  const num = (k: string, d: number, min = 0, max = 100) => {
-    const raw = typeof o[k] === 'string' ? (o[k] as string).trim() : o[k]
-    const unset = raw === undefined || raw === null || raw === ''
-    const v = unset ? NaN : Number(raw)
-    if (Number.isFinite(v) && v >= min && v <= max) return v
-    if (!unset) notes.push(`${k} "${String(raw)}" is out of range; using ${d}.`)
-    return d
-  }
-  const warn = { five_hour: num('warn_at_percent_left', 7), seven_day: num('weekly_warn_at_percent_left', 3) }
-  const pause = { five_hour: num('pause_at_percent_left', 4), seven_day: num('weekly_pause_at_percent_left', 2) }
-  for (const [k, w, p] of [['', warn.five_hour, pause.five_hour], ['weekly_', warn.seven_day, pause.seven_day]] as const)
-    if (w <= p) notes.push(`${k}warn_at_percent_left ${w} is not above ${k}pause_at_percent_left ${p}, so there is no separate warning.`)
-  return {
-    warn, pause, notes,
-    gateCalls: num('gate_after_tool_calls', 5, 0, 1000),
-    gatePoints: num('gate_after_points', 3, 1),
-    // Relative to the project root, plain characters only, not .git or .claude; anything else falls back (facts.sh applies the same rule).
-    dir: ((d: string) => (d && d !== '.' && !d.startsWith('/') && !d.includes('..') && /^[A-Za-z0-9._/-]+$/.test(d) && !/^\.(?:git|claude)(?:\/|$)/i.test(d) ? d : '.handoffs'))(String(o.handoff_dir ?? '').trim().replace(/^\.\//, '').replace(/\/+$/, '').replace(/\/{2,}/g, '/')),
-    words: num('handoff_word_budget', 600, 100, 10000),
-    // Context-size handoff: off (0) unless set. Repeats every ctxStep points (0 = once) until a handoff passes.
-    ctxAt: num('context_handoff_at_percent', 0, 0, 99),
-    ctxStep: num('context_renudge_points', 5, 0, 100),
-  }
-}
 
 let phase: Phase = 'normal'
 let simulated: number | undefined
@@ -205,7 +91,7 @@ const MAX_SNAP_FILES = 100
 async function snapshot($: $): Promise<Snap | undefined> {
   const head = await git($, 'rev-parse', '--short', 'HEAD')
   if (!head) return
-  const files = dirtyPaths(await git($, '-c', 'core.quotePath=false', 'status', '--porcelain'))
+  const files = dirtyPaths(await git($, '-c', 'core.quotePath=false', 'status', '--porcelain'), cfg.dir)
   return { head, diff: fingerprint(await git($, 'diff', '--no-ext-diff', '--no-textconv', 'HEAD')), count: files.length, files: files.slice(0, MAX_SNAP_FILES) }
 }
 
@@ -308,23 +194,11 @@ async function onReading($: $, rateLimits: readonly SessionRateLimit[]) {
         w.fired.add('warn')
         owner = r.kind
         phase = 'warned'
-        pending = `${pending ? `${pending}\n\n` : ''}AUTO-PAUSE: warning. ${usage(r.kind, w.used, w.resetsAt)}\nPrefer finishing the current step over starting new work, and keep your task list current. A pause notice follows at ${cfg.pause[r.kind]}% left.`
+        pending = `${pending ? `${pending}\n\n` : ''}AUTO-PAUSE: warning. ${usage(LABEL[r.kind], w.used, w.resetsAt)}\nPrefer finishing the current step over starting new work, and keep your task list current. A pause notice follows at ${cfg.pause[r.kind]}% left.`
       }
     }
   }
   if (phase === 'pausing' && pause && (windows.get(pause.kind)?.used ?? 0) >= pause.usedAtNotice + cfg.gatePoints) phase = 'gated'
-}
-
-function usage(kind: Kind, used: number, resetsAt?: string) {
-  return `${LABEL[kind]} usage ${used}% used (${round(100 - used)}% left), ${resetsAt ? `resets ${stamp(new Date(resetsAt))}` : 'reset time unknown'}.`
-}
-
-// Same text as skills/writing-handoffs/scripts/facts.sh prints, so manual handoffs can be checked against it.
-function resumePrompt(root: string, path: string, inGit: boolean) {
-  const check = inGit
-    ? 'Check that `git status` and HEAD match its "Repo state" section (if not, tell the user before editing). Run the commands under "Verify" and each "check with" command under "Outside operations", and tell the user if a result differs from the recorded one, then start with Next step 1.'
-    : 'Check its "Repo state" section. Run the commands under "Verify" and each "check with" command under "Outside operations", and tell the user if a result differs from the recorded one, then start with Next step 1.'
-  return `Resume paused work in ${root}.\nRead ${path} first. It is your only context from the previous session.\n${check}\nRead only the files it points to unless you need more, and ask the user before doing anything outside its Goal.\nIf the user tells you something in this session that differs from the handoff, follow the user.`
 }
 
 // Where a new handoff goes and what the notice tells Claude about the repo. `tag` names the trigger in the file name.
@@ -364,7 +238,7 @@ async function prepare($: $, tag: string) {
 async function startPause($: $, kind: Kind, used: number, resetsAt?: string) {
   const { root, path, repo, head, gitRisk, outside, prompt } = await prepare($, 'auto-pause')
   const notice = [
-    `AUTO-PAUSE: pause threshold reached. ${usage(kind, used, resetsAt)} (This comes from the auto-pause plugin the user installed to save work before the usage limit.)`,
+    `AUTO-PAUSE: pause threshold reached. ${usage(LABEL[kind], used, resetsAt)} (This comes from the auto-pause plugin the user installed to save work before the usage limit.)`,
     `Do not start new work. Finish or revert the step in progress (at most ${cfg.gateCalls} more tool calls), then use the writing-handoffs skill and write exactly the handoff path below, in under ${cfg.words} words.`,
     `Handoff path: ${path}`,
     `Repo state: ${repo}`,
@@ -431,37 +305,6 @@ async function excludeDir($: $, exclude: string, root: string) {
   await $.fs.write(file, `${text}${text && !text.endsWith('\n') ? '\n' : ''}${line}\n`).catch(() => {})
 }
 
-// `want` is the resume prompt this file must carry: the notice's while pausing, else the one built for its own path
-// (a prompt copied from an older handoff, or typed from memory, points the next session at the wrong file or skips the HEAD check).
-function validate(full: string, want: string, headNow = '', dirty: string[] = [], p?: typeof pause, root = '') {
-  const problems: string[] = []
-  const text = full.split(FACTS)[0]!
-  const top = text.split('\n').slice(0, 25).join('\n')
-  if (!flat(top).includes(flat(want)))
-    problems.push(p ? 'Put the resume prompt from the AUTO-PAUSE notice verbatim in a ```text block at the top.' : `Put this resume prompt verbatim in a \`\`\`text block at the top:\n${want}`)
-  for (const h of REQUIRED) if (!new RegExp(`^##\\s+${h}\\b`, 'mi').test(text)) problems.push(`Add the "## ${h}" section.`)
-  // An empty heading reads as "nothing here" or "forgot"; the next session can't tell which.
-  for (const m of text.matchAll(/^##[ \t]+([^\n]+)(?:\n|$)(?=\s*(?:^##\s|(?![\s\S])))/gm)) {
-    const h = m[1]!.trim()
-    problems.push(REQUIRED.some(r => h.startsWith(r)) ? `Fill the empty "## ${h}" section.` : `Fill or remove the empty "## ${h}" section.`)
-  }
-  const next = /^##\s+Next steps\b[^\n]*\n([\s\S]*?)(?=^##\s|(?![\s\S]))/im.exec(text)
-  if (next && !/^\s*(\d+\.|[-*])\s+\S/m.test(next[1] ?? '')) problems.push('"Next steps" needs at least one item.')
-  const words = text.split(/\s+/).filter(Boolean).length
-  if (words > cfg.words * 1.2) problems.push(`Cut it to about ${cfg.words} words (now ${words}).`)
-  for (const block of text.matchAll(/^```[^\n]*\n([\s\S]*?)^```/gm))
-    if ((block[1] ?? '').split('\n').length - 1 > 15) { problems.push('Replace code blocks over 15 lines with path:line pointers.'); break }
-  const repo = /^##\s+Repo state\b[^\n]*\n([\s\S]*?)(?=^##\s|(?![\s\S]))/im.exec(text)
-  // Either the commit at the pause or the current one (Claude may have committed during the grace calls).
-  const heads = [p?.head, headNow].filter((h): h is string => !!h)
-  if (heads.length && repo && !heads.some(h => (repo[1] ?? '').includes(h))) problems.push(`"## Repo state" must name HEAD ${headNow || heads[0]}, the commit this handoff was written at.`)
-  // A file left out here is work the next session never hears about (often one edited during the grace calls).
-  const missing = dirty.length <= MAX_DIRTY ? dirty.filter(f => !mentions(root ? text.split(`${root}/`).join('') : text, f, dirty)) : []
-  if (missing.length) problems.push(`Name these uncommitted files and their state in "## Status" or "## Repo state": ${missing.join(', ')}.`)
-  if (SECRETS.some(re => re.test(text))) problems.push('Remove the secret-looking string (key, token, password, or private key).')
-  return problems
-}
-
 async function logOutcome($: $, outcome: Outcome) {
   if (!pause || simulated !== undefined) return // simulated readings would skew the calibration
   const entry: Calibration = {
@@ -501,29 +344,6 @@ async function sessionFacts($: $, root: string) {
   const todos = plan.slice(0, 20)
     .map(t => `${t.status === 'completed' ? '[x]' : t.status === 'in_progress' ? '[>]' : '[ ]'} ${flat(redact(String(t.content))).slice(0, 120)}`)
   return { asks, edited, todos }
-}
-
-// The CLI keeps its plan with TodoWrite (whole list each call); the desktop app with update_plan, which sends the
-// whole list once ({items}) and then only moves ({advance}, {done: [n], start: n}, 1-based), so replay those.
-type Todo = { content?: unknown; status?: unknown }
-function todoList(uses: { tool: string; input: Record<string, unknown> }[]): Todo[] {
-  let plan: Todo[] = []
-  for (const u of uses) {
-    if (u.tool === 'TodoWrite' && Array.isArray(u.input.todos)) plan = u.input.todos as Todo[]
-    else if (/(?:^|__)update_plan$/.test(u.tool)) {
-      if (Array.isArray(u.input.items)) { plan = (u.input.items as Todo[]).map(t => ({ ...t })); continue }
-      const set = (i: unknown, status: string) => { if (typeof i === 'number' && plan[i - 1]) plan[i - 1] = { ...plan[i - 1], status } }
-      if (Array.isArray(u.input.done)) for (const i of u.input.done) set(i, 'completed')
-      if (u.input.advance === true) {
-        const cur = plan.findIndex(t => t.status === 'in_progress')
-        if (cur >= 0) set(cur + 1, 'completed')
-        const next = plan.findIndex((t, i) => i > cur && t.status === 'pending')
-        if (next >= 0) set(next + 1, 'in_progress')
-      }
-      if (u.input.start !== undefined) set(u.input.start, 'in_progress')
-    }
-  }
-  return plan
 }
 
 async function appendFacts($: $, file: string, text: string, root: string) {
@@ -664,7 +484,7 @@ export const register: Register = (on, options) => {
     // facts.sh can read only git and the clock, so a manual handoff gets usage and the budget from here.
     if (e.tool === 'Bash' && String((e as { command?: unknown }).command ?? '').includes('writing-handoffs/scripts/facts.sh')) {
       const now = await $.clock.now()
-      const live = [...windows].filter(([, w]) => !w.resetsAt || Date.parse(w.resetsAt) > now).map(([k, w]) => usage(k, w.used, w.resetsAt))
+      const live = [...windows].filter(([, w]) => !w.resetsAt || Date.parse(w.resetsAt) > now).map(([k, w]) => usage(LABEL[k], w.used, w.resetsAt))
       context.push(`auto-pause: ${live.join(' ') || 'usage unknown (no current reading).'} Word budget: ${cfg.words}.`)
     }
     const file = (e as { file_path?: unknown }).file_path
@@ -677,7 +497,7 @@ export const register: Register = (on, options) => {
       const root = p?.root ?? (await git($, 'rev-parse', '--show-toplevel'))
       const abs = isAbs(String(file)) ? String(file) : `${await $.session.cwd()}/${file}`
       const want = p?.prompt ?? resumePrompt(root || (await $.session.cwd()), abs, !!root)
-      const problems = text === undefined ? [] : validate(text, want, (p ? p.head : root) ? await git($, 'rev-parse', '--short', 'HEAD') : '', root ? dirtyPaths(await git($, '-c', 'core.quotePath=false', 'status', '--porcelain')) : [], p, root)
+      const problems = text === undefined ? [] : validate(text, want, cfg, (p ? p.head : root) ? await git($, 'rev-parse', '--short', 'HEAD') : '', root ? dirtyPaths(await git($, '-c', 'core.quotePath=false', 'status', '--porcelain'), cfg.dir) : [], p, root)
       if (text !== undefined && !(await inside($, abs, root || (await $.session.cwd())))) {
         context.push(`AUTO-PAUSE: ${file} leads outside the project, so it was not checked or extended. Write handoffs to a regular file in ${root || (await $.session.cwd())}/${cfg.dir}.`)
       } else if (text !== undefined && !problems.length) {
@@ -772,7 +592,7 @@ export const register: Register = (on, options) => {
     : ((await $.store.get(`last:${root}`)) as { path: string; prompt: string; at: string } | undefined)
     const log = ((await $.store.get('calibration')) as Calibration[] | undefined) ?? []
     const lines = [`State: ${phase}${simulated !== undefined ? ` (simulated ${simulated}% left)` : ''}`]
-    for (const [kind, w] of windows) lines.push(`${usage(kind, w.used, w.resetsAt)}`)
+    for (const [kind, w] of windows) lines.push(`${usage(LABEL[kind], w.used, w.resetsAt)}`)
     if (!hasData) lines.push("No usage data yet. It arrives with Claude's first reply on a Pro or Max plan; API keys and Team or Enterprise seats never send it, so the plugin stays idle.")
     lines.push(`Thresholds: warn at ${cfg.warn.five_hour}% left, pause at ${cfg.pause.five_hour}% left (weekly ${cfg.warn.seven_day}/${cfg.pause.seven_day}).`)
     lines.push(`Gate after ${cfg.gateCalls} tool calls or ${cfg.gatePoints} points. Handoff folder ${cfg.dir}. Word budget ${cfg.words}.`)
@@ -789,13 +609,4 @@ export const register: Register = (on, options) => {
     }
     return { text: lines.join('\n') }
   }).catch(() => ({ text: 'Status failed; see claude --debug.' }))
-}
-
-function round(n: number) {
-  return Math.round(n * 10) / 10
-}
-
-function stamp(d: Date, sep = ' ') {
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}${sep}${p(d.getHours())}${sep === 'T' ? '' : ':'}${p(d.getMinutes())}`
 }

@@ -96,6 +96,57 @@ test('a holder whose lock was taken over does not remove the new holder\'s lock'
   assert.equal(existsSync(lock), true)
 })
 
+test('a lock cleared and retaken while this process was about to clear it is left to its new holder', async () => {
+  const dir = tmp()
+  const file = join(dir, 'f.json')
+  const lock = `${file}.lock`
+  mkdirSync(lock)
+  const old = new Date(Date.now() - STALE_MS - 1000)
+  utimesSync(lock, old, old)
+  let ran = false
+  const retake = () => {
+    if (ran) return
+    ran = true
+    // Between this process seeing the dead lock and clearing it, another hook cleared it and a third took it.
+    rmSync(lock, { recursive: true })
+    mkdirSync(lock)
+    writeFileSync(join(lock, 'owner'), 'C')
+  }
+  await assert.rejects(withLock(file, async () => undefined, { waitMs: 200, beforeClear: retake }), LockTimeout)
+  assert.ok(ran)
+  assert.equal(readFileSync(join(lock, 'owner'), 'utf8'), 'C')
+  assert.equal(existsSync(`${lock}.clear`), false)
+})
+
+test('a clear lock left by a dead remover throws naming it', async () => {
+  const dir = tmp()
+  const file = join(dir, 'f.json')
+  const lock = `${file}.lock`
+  const old = new Date(Date.now() - STALE_MS - 1000)
+  for (const d of [lock, `${lock}.clear`]) { mkdirSync(d); utimesSync(d, old, old) }
+  await assert.rejects(withLock(file, async () => undefined, { waitMs: 200 }), (e: Error) => !(e instanceof LockTimeout) && e.message.includes(`${lock}.clear`))
+})
+
+// Real processes taking turns at a dead lock. The race needs a remover to stall between seeing the dead lock and
+// clearing it, which this cannot force (the test above does); it checks the processes never hold the lock together.
+test('processes racing to clear a dead lock never hold it together', async () => {
+  const dir = tmp()
+  const file = join(dir, 'f.json')
+  const log = join(dir, 'log')
+  writeFileSync(log, '')
+  const worker = join(import.meta.dirname, 'lock-worker.ts')
+  for (let round = 0; round < 5; round++) {
+    mkdirSync(`${file}.lock`)
+    const old = new Date(Date.now() - STALE_MS - 1000)
+    utimesSync(`${file}.lock`, old, old)
+    await Promise.all(Array.from({ length: 12 }, () => run(process.execPath, [worker, file, log])))
+  }
+  const lines = readFileSync(log, 'utf8').trim().split('\n')
+  assert.equal(lines.length, 5 * 12 * 2)
+  for (let i = 0; i < lines.length; i += 2) assert.equal(lines[i + 1], `-${lines[i]!.slice(1)}`, `two holders at line ${i + 1}:\n${lines.slice(Math.max(0, i - 2), i + 4).join('\n')}`)
+  assert.equal(existsSync(`${file}.lock`), false)
+})
+
 test('readSaved reads the state without the lock', async () => {
   const dir = tmp()
   assert.equal(readSaved(dir, 's1'), undefined)

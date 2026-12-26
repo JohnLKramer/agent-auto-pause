@@ -23,11 +23,38 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 const owner = (lock: string) => {
   try { return readFileSync(join(lock, 'owner'), 'utf8') } catch { return undefined }
 }
+const ageOf = (p: string) => {
+  try { return Date.now() - statSync(p).mtimeMs } catch { return 0 } // gone: not stale
+}
+
+// Removes a dead lock. Removers take turns under `<lock>.clear` and look at the lock's age again under it.
+// While a remover holds that, the lock can change only by its holder releasing it, and a lock older than STALE_MS
+// has no live holder. So a lock cleared and retaken by a live hook since this process looked is young and stays.
+// The clear lock is held for a few synchronous calls only. One older than STALE_MS means a remover died there,
+// and no process can tell safely what it left, so that throws for the user to delete it.
+function clearDead(lock: string) {
+  const clear = `${lock}.clear`
+  try {
+    mkdirSync(clear)
+  } catch (e) {
+    if ((e as { code?: unknown }).code !== 'EEXIST') throw new Error(`auto-pause could not create ${clear}: ${(e as Error).message}`)
+    if (ageOf(clear) > STALE_MS) throw new Error(`auto-pause found ${clear}, left by a hook that died while removing a dead lock; delete it to go on`)
+    return // another process is removing it now
+  }
+  try {
+    if (ageOf(lock) > STALE_MS) rmSync(lock, { recursive: true, force: true })
+  } finally {
+    rmSync(clear, { recursive: true, force: true })
+  }
+}
+
+// `beforeClear` is for tests: it runs after a lock looked dead and before clearDead, where other hooks can act.
+export type LockOptions = { waitMs?: number; beforeClear?: () => void }
 
 // Runs fn while holding `<file>.lock`, a folder: mkdir either creates it or fails, never both, across processes.
 // The holder writes a token into it and on release removes the lock only if the token is still its own.
-// A lock older than STALE_MS is moved aside and removed, so two processes cleaning it up cannot remove a fresh one.
-export async function withLock<T>(file: string, fn: () => Promise<T>, waitMs = LOCK_WAIT_MS): Promise<T> {
+// A lock older than STALE_MS is removed by clearDead.
+export async function withLock<T>(file: string, fn: () => Promise<T>, { waitMs = LOCK_WAIT_MS, beforeClear }: LockOptions = {}): Promise<T> {
   const lock = `${file}.lock`
   const token = `${process.pid}.${Math.random().toString(36).slice(2)}`
   mkdirSync(dirname(file), { recursive: true })
@@ -46,15 +73,9 @@ export async function withLock<T>(file: string, fn: () => Promise<T>, waitMs = L
       }
       if ((e as { code?: unknown }).code !== 'EEXIST') throw new Error(`auto-pause could not create the lock ${lock}: ${(e as Error).message}`)
     }
-    const age = (() => {
-      try { return Date.now() - statSync(lock).mtimeMs } catch { return 0 } // just released: retry at once
-    })()
-    if (age > STALE_MS) {
-      const aside = `${lock}.stale.${token}`
-      try {
-        renameSync(lock, aside)
-        rmSync(aside, { recursive: true, force: true })
-      } catch { /* another process removed or took it; the next mkdir decides */ }
+    if (ageOf(lock) > STALE_MS) {
+      beforeClear?.()
+      clearDead(lock)
       continue
     }
     if (Date.now() - start >= waitMs) throw new LockTimeout(`auto-pause could not get the lock ${lock} within ${waitMs / 1000} s; another auto-pause hook holds it`)
@@ -63,7 +84,7 @@ export async function withLock<T>(file: string, fn: () => Promise<T>, waitMs = L
   try {
     return await fn()
   } finally {
-    // Taken over as stale (this process overran STALE_MS): the lock is now another holder's.
+    // Removed as dead (this process outlived STALE_MS): the lock is now another holder's.
     if (owner(lock) === token) rmSync(lock, { recursive: true, force: true })
   }
 }
@@ -143,5 +164,5 @@ export async function withState<T>(dataDir: string, sessionId: string, fn: (stat
     const out = await fn(state, extra)
     writeAtomic(file, `${JSON.stringify({ state, extra })}\n`)
     return out
-  }, waitMs)
+  }, { waitMs })
 }

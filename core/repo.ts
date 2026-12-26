@@ -44,13 +44,14 @@ export async function resumeCheck(io: Io, dir: string, was: Snap, file: string, 
 // `<YYYY-MM-DDTHHMM>-<tag>[-<session>][-facts][-N].md` (prepare, writeFallback), so the leading minute orders them
 // whichever tool wrote them; the tag after it differs (auto-pause, context) and must not decide. Only a later minute
 // counts: the file's own -facts duplicates carry its minute, so they are never named as newer.
-// Handoffs are excluded from git, so they are untracked (-o lists ignored files too: no --exclude-standard).
+// Handoffs are usually excluded from git, so untracked (-o lists ignored files too: no --exclude-standard); -c adds
+// any the user committed.
 async function newerHandoff(io: Io, dir: string, file: string, root: string): Promise<string | undefined> {
   const base = (p: string) => p.split('/').pop()!
   const minute = (name: string) => /^\d{4}-\d{2}-\d{2}T\d{4}(?=-)/.exec(name)?.[0]
   const at = minute(base(file))
   if (!at) return
-  const listed = await io.git(['-c', 'core.quotePath=false', 'ls-files', '-o', '--full-name', '--', `:(top)${dir}/*.md`])
+  const listed = await io.git(['-c', 'core.quotePath=false', 'ls-files', '-c', '-o', '--full-name', '--', `:(top)${dir}/*.md`])
   let best: { name: string; path: string } | undefined
   for (const rel of listed.split('\n').map(l => l.trim()).filter(Boolean)) {
     const name = base(rel)
@@ -80,9 +81,9 @@ export async function prepare(s: Session, tag: string) {
   const top = await io.git(['rev-parse', '--show-toplevel'])
   const root = top || s.cwd
   const dir = `${root}/${cfg.dir}`
-  // Two sessions pausing in the same minute must not pick the same name: add a short session id.
+  // Two sessions pausing in the same minute must not pick the same name: add a short session tag.
   const id = s.id
-  const sid = id && id !== 'unknown' ? id.replace(/[^A-Za-z0-9]/g, '').slice(0, 6) : ''
+  const sid = s.sessionTag ?? (id && id !== 'unknown' ? id.replace(/[^A-Za-z0-9]/g, '').slice(0, 6) : '')
   const base = `${dir}/${stamp(new Date(await io.now()), 'T')}-${tag}${sid ? `-${sid}` : ''}`
   let path = `${base}.md`
   for (let n = 2; await taken(io, path); n++) path = `${base}-${n}.md`

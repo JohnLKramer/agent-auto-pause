@@ -87,6 +87,17 @@ test('locks after 5 tool calls; handoff patch and git status still pass', async 
   assert.equal(denied(await pre(w, 'Bash', { command: 'git status | sh' })), true)
 })
 
+test('parallel sessions with UUIDv7 ids pausing in the same minute get different paths', async () => {
+  const w = world()
+  // UUIDv7: the first characters are the timestamp, so sessions started close together share them.
+  w.session = '019b5c2a-7e10-7000-8000-00000000000a'
+  const a = (await pause(w)).path
+  w.session = '019b5c2a-7e10-7000-8000-00000000000b'
+  const b = (await pause(w)).path
+  assert.notEqual(a, b)
+  assert.ok(!a.includes('019b5c'), a)
+})
+
 test('spawn_agent is denied while pausing', async () => {
   const w = world()
   assert.equal(denied(await pre(w, 'spawn_agent', { message: 'go' })), false)

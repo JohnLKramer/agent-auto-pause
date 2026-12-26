@@ -1,6 +1,6 @@
 import { realpath } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
-import { isPauseFile } from '../core/engine.ts'
+import { isAbs, isPauseFile } from '../core/engine.ts'
 import type { Session } from '../core/engine.ts'
 import { inside } from '../core/repo.ts'
 import { isSafeShell } from '../core/shell.ts'
@@ -45,13 +45,33 @@ export async function canon(p: string): Promise<string> {
   }
 }
 
-// A patch path as an absolute path. The pause's own file is returned as the exact pause path, however it was spelled
-// (Codex's cwd may reach the project through a link that git's root does not).
-export async function patchTarget(s: Session, p: string): Promise<string> {
-  const abs = resolve(s.cwd, p)
+// Is p, as Codex would write it from cwd, the pause's own file? Both readings must land on it: `..` taken as
+// written (resolve) and `..` taken by the file system after links (a/link/.. is link's real parent). Each is compared
+// once every link is followed, since Codex's cwd may reach the project through a link that git's root does not.
+async function isPauseTarget(s: Session, p: string): Promise<boolean> {
   const want = s.state.pause?.path
-  if (want && (abs === want || (await canon(abs)) === (await canon(want)))) return want
-  return abs
+  if (!want) return false
+  const real = await canon(want)
+  const raw = isAbs(p) ? p : `${s.cwd}/${p}`
+  return (await canon(resolve(s.cwd, p))) === real && (await canonRaw(raw)) === real
+}
+
+// canon without normalizing `..` first: realpath of `a/link/..` follows the link, then goes up.
+async function canonRaw(p: string): Promise<string> {
+  const rest: string[] = []
+  for (let at = p; ; ) {
+    const real = await realpath(at).catch(() => undefined)
+    if (real !== undefined) return resolve(real, ...rest.reverse())
+    const cut = at.lastIndexOf('/')
+    if (cut <= 0) return resolve(p)
+    rest.push(at.slice(cut + 1))
+    at = at.slice(0, cut)
+  }
+}
+
+// A patch path as an absolute path. The pause's own file is returned as the exact pause path, however it was spelled.
+export async function patchTarget(s: Session, p: string): Promise<string> {
+  return (await isPauseTarget(s, p)) ? s.state.pause!.path : resolve(s.cwd, p)
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
@@ -59,22 +79,19 @@ const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 
 async function isHandoffPatch(patch: string, s: Session) {
   const { paths, moves, unknown } = parsePatch(patch)
   if (!paths.length || moves || unknown) return false
-  for (const p of paths) {
-    if (p.split(/[\\/]/).includes('..')) return false
-    if (!isPauseFile(s, await patchTarget(s, p))) return false
-  }
+  for (const p of paths) if (!(await isPauseTarget(s, p)) || !isPauseFile(s, s.state.pause!.path)) return false
   return true
 }
 
 // Paths for cat and sed: plain names only. No ~ (home), = (zsh's command lookup), globs, ^ or : (zsh patterns), or options.
 const PATH = /^[\w./@%+,-]+$/
 
-// `cat <paths>` or `sed -n N[,M]p <paths>`, every path a file inside the project once links are followed.
+// `cat <paths>` or `sed -n N[,M]p <paths>` (the range may be in single quotes), every path a file inside the project once links are followed.
 async function isPlainRead(cmd: string, base: string, root: string, s: Session) {
   const t = cmd.split(' ').filter(Boolean)
   let paths: string[]
   if (t[0] === 'cat') paths = t.slice(1)
-  else if (t[0] === 'sed' && t[1] === '-n' && /^\d+(?:,\d+)?p$/.test(t[2] ?? '')) paths = t.slice(3)
+  else if (t[0] === 'sed' && t[1] === '-n' && /^(?:\d+(?:,\d+)?p|'\d+(?:,\d+)?p')$/.test(t[2] ?? '')) paths = t.slice(3)
   else return false
   if (!paths.length || paths.some(p => p.startsWith('-') || !PATH.test(p))) return false
   for (const p of paths) if (!(await inside(s.io, resolve(base, p), root))) return false

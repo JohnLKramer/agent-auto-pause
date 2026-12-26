@@ -41,3 +41,9 @@ test('the Codex marketplace lists auto-pause from the repo root', () => {
     },
   ])
 })
+
+test('hook.mjs runs main.ts only on a Node that strips types by default', async () => {
+  const { nodeOk } = await import('../../codex/node.mjs')
+  for (const v of ['22.18.0', '22.20.1', '23.6.0', '23.11.0', '24.0.0', '25.2.1']) assert.equal(nodeOk(v), true, v)
+  for (const v of ['20.19.0', '22.6.0', '22.17.9', '23.0.0', '23.5.0']) assert.equal(nodeOk(v), false, v)
+})

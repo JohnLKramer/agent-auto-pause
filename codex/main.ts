@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -36,8 +37,11 @@ const USAGE_EVENTS = new Set(['UserPromptSubmit', 'PreToolUse', 'PostToolUse', '
 // Typed by the user and answered by the hook; the model never sees them. Only a prompt can release, so the model cannot.
 const STATUS = 'auto-pause status'
 const RELEASE = 'auto-pause release'
-// A model request that failed on the plan limit (PostModelRequest `error`).
-const LIMIT_ERROR = /rate.?limit|usage.?limit|429/i
+// A model request that failed on the plan limit (PostModelRequest `error`): "usage limit", usage_limit_reached.
+// Not a bare 429 or "rate limit": the event fires per attempt, retries included, and a 429 Codex retries is not the limit.
+const LIMIT_ERROR = /usage[ _-]?limit/i
+// Told with every gate denial: the model cannot release, so it can only pass this on.
+const RELEASE_HINT = 'To unlock early, the user (only the user, not Codex) can type `auto-pause release` as a whole message.'
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 const text = (v: unknown, what: string) => {
@@ -111,7 +115,7 @@ async function namedHandoffs(s: Session, text: string): Promise<string[]> {
 // A typed command is answered here and blocked, so it never reaches the model and is not kept as a user prompt.
 async function userPrompt(s: Session, extra: Extra, prompt: unknown, sim: number | undefined): Promise<Out> {
   if (typeof prompt !== 'string') return context('UserPromptSubmit', takeNotices(s))
-  const typed = prompt.trim()
+  const typed = prompt.trim().toLowerCase()
   if (typed === STATUS) return { decision: 'block', reason: await statusText(s, { state: sim !== undefined ? ` (simulated ${sim}% left)` : '' }) }
   if (typed === RELEASE) {
     const released = await release(s)
@@ -146,8 +150,10 @@ async function handle(ev: Event, env: Env): Promise<Out> {
   const sim = simulation(env)
   const usage = USAGE_EVENTS.has(name) ? usageNow(ev.transcript_path, sim) : undefined
   const notices: string[] = []
+  // Codex ids are UUIDv7, timestamp first: their first characters would match across parallel sessions.
+  const sessionTag = randomBytes(3).toString('hex')
   const session = (state: State, extra: Extra): Session => ({
-    io: nodeIo(cwd, dataDir, notices), cfg, state, id, cwd, simulated: sim !== undefined, words: WORDS,
+    io: nodeIo(cwd, dataDir, notices), cfg, state, id, cwd, simulated: sim !== undefined, words: WORDS, sessionTag,
     facts: async () => ({ userTexts: [...extra.userTexts], editedPaths: [...extra.editedPaths], todos: [...extra.todos] }),
   })
   const out = await withState(dataDir, id, async (state, extra): Promise<Out> => {
@@ -173,8 +179,10 @@ async function handle(ev: Event, env: Env): Promise<Out> {
       case 'PreToolUse': {
         await expirePause(s)
         if (!isActive(state)) return {} // the gate lets everything through; skip classifying
-        const deny = gate(s, await classify(ev.tool_name, ev.tool_input, s))
-        return deny === undefined ? {} : { hookSpecificOutput: { hookEventName: name, permissionDecision: 'deny', permissionDecisionReason: deny } }
+        const call = await classify(ev.tool_name, ev.tool_input, s)
+        const deny = gate(s, call)
+        if (deny === undefined) return {}
+        return { hookSpecificOutput: { hookEventName: name, permissionDecision: 'deny', permissionDecisionReason: call === 'agent' ? deny : `${deny}\n${RELEASE_HINT}` } }
       }
       case 'PermissionRequest': {
         // Only the handoff and read-only git skip the prompt, as in Claude: never through a folder that leads

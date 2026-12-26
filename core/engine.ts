@@ -29,7 +29,9 @@ export const newState = (): State => ({ phase: 'normal', hasData: false, windows
 // `simulated`: readings are dev-simulated, so outcomes stay out of the calibration.
 // `onHandoff`: called when a pause ends with its handoff on disk (the Claude adapter's context ask counts as answered).
 // `words`: what the adapter's agent, tools and commands are called in text the user or the model reads.
-export type Session = { io: Io; cfg: Config; state: State; id: string; cwd: string; facts(): Promise<RawFacts>; simulated: boolean; words: Wording; onHandoff?: () => void }
+// sessionTag: the short id in a new handoff's name, so sessions pausing in the same minute differ. Without it, the
+// first 6 letters and digits of id (Claude's ids are random from the start).
+export type Session = { io: Io; cfg: Config; state: State; id: string; cwd: string; facts(): Promise<RawFacts>; simulated: boolean; words: Wording; sessionTag?: string; onHandoff?: () => void }
 export type Wording = {
   agent: string // who writes the handoff: 'Claude'
   status: string // how the user asks for the status: '/auto-pause-status'

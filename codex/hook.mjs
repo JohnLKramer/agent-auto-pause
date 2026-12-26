@@ -1,8 +1,9 @@
 // Codex runs this once per hook event. Plain JavaScript, so an older Node can still say what it needs:
-// main.ts relies on Node's type stripping, on by default from 22.18.
-const [major, minor] = process.versions.node.split('.').map(Number)
-if (major < 22 || (major === 22 && minor < 18)) {
-  process.stdout.write(`${JSON.stringify({ systemMessage: `auto-pause needs Node 22.18 or newer (this is ${process.versions.node}), so it is off.` })}\n`)
+// main.ts relies on Node's type stripping, on by default from 22.18 (22.x) and 23.6 (23.x).
+import { nodeOk } from './node.mjs'
+
+if (!nodeOk(process.versions.node)) {
+  process.stdout.write(`${JSON.stringify({ systemMessage: `auto-pause needs Node 22.18 or newer, or 23.6 or newer on Node 23 (this is ${process.versions.node}), so it is off.` })}\n`)
 } else {
   try {
     await import('./main.ts')

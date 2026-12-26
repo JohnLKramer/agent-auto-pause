@@ -60,6 +60,19 @@ test('pasting an older prompt names the newer handoff', async () => {
   assert.ok(!r.includes('-facts.md'), r)
 })
 
+test('a newer handoff committed to git is named too', async () => {
+  const w = world()
+  const { resume } = await fallback(w)
+  const newer = join(w.root, '.handoffs', '2099-01-01T0000-context.md')
+  writeFileSync(newer, '# Handoff\n')
+  w.git('add', '-f', '.handoffs/2099-01-01T0000-context.md')
+  w.git('commit', '-q', '-m', 'keep a handoff')
+  w.session = 's-test-2'
+  w.at(10)
+  const r = ctx(await prompt(w, resume))
+  assert.ok(r.includes(`a newer handoff exists for this project: ${newer}.`), r)
+})
+
 test('a handoff written by the Claude adapter format is checked', async () => {
   const w = world()
   const snap = await snapshot(nodeIo(w.root, w.data, []), '.handoffs')
@@ -107,6 +120,18 @@ test('a shell command containing "auto-pause release" does not unlock', async ()
   assert.equal(denied(await pre(w, 'Bash', npm)), true)
 })
 
+test('typed commands match whatever the case, and the gate tells the user how to release', async () => {
+  const w = world()
+  w.at(50)
+  assert.match((await prompt(w, '  Auto-Pause STATUS ')).reason, /^State: normal/)
+  await lock(w)
+  const deny = await pre(w, 'Bash', npm)
+  assert.match(deny.hookSpecificOutput.permissionDecisionReason, /type `auto-pause release`/)
+  assert.match(deny.hookSpecificOutput.permissionDecisionReason, /only the user/i)
+  assert.match((await prompt(w, 'Auto-Pause Release')).reason, /Gate released by you/)
+  assert.equal(denied(await pre(w, 'Bash', npm)), false)
+})
+
 test('SubagentStart while pausing tells the subagent to return', async () => {
   const w = world()
   w.at(50)
@@ -130,11 +155,23 @@ test('failed request with a rate limit near the threshold writes the facts-only 
   assert.match(readFileSync(join(w.root, '.handoffs', files[0]!), 'utf8'), /^# Handoff: facts only/)
 })
 
+test('a transient 429 or rate limit while locked writes nothing; only usage-limit wording does', async () => {
+  const w = world()
+  await lock(w)
+  // PostModelRequest fires per attempt, retries included: a 429 that Codex retries is not the plan limit.
+  for (const e of ['stream error: 429 Too Many Requests', 'rate limit exceeded, retrying in 2s', 'Rate_Limit reached for requests per minute'])
+    assert.deepEqual(await failed(w, e), {}, e)
+  assert.equal(existsSync(join(w.root, '.handoffs')), false)
+  assert.equal(denied(await pre(w, 'Bash', npm)), true)
+  const r = await failed(w, '{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}')
+  assert.match(r.systemMessage, /Facts-only handoff written/)
+})
+
 test('failed request at low usage writes nothing', async () => {
   const w = world()
   w.at(50)
   await prompt(w, 'the ask')
-  assert.deepEqual(await failed(w, 'rate limit exceeded'), {})
+  assert.deepEqual(await failed(w, 'usage limit reached'), {})
   // Near the threshold, a failure that is not a limit, or a request that did not fail, writes nothing either.
   w.at(94)
   await prompt(w, 'more')

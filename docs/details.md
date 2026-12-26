@@ -85,14 +85,14 @@ Untested on a live Codex: the Codex adapter (`codex/`) is built from OpenAI's ho
 | Lock | tool calls refused | `PreToolUse` deny |
 | Allowed while locked | the handoff write, Read, Grep, Glob, read-only git | an `apply_patch` that touches only the handoff file, `update_plan`, read-only git, and `cat` or `sed -n N,Mp` on files inside the project. In both, reads and git are capped at 10 once locked |
 | Approved without asking | the handoff write and read-only git | the same, through `PermissionRequest` |
-| Limit hit before the handoff | `StopFailure` | no such event: `PostModelRequest` with `status: failed` and an error naming a rate or usage limit or 429, and only once the window is at or below the warn level |
+| Limit hit before the handoff | `StopFailure` | no such event: `PostModelRequest` with `status: failed` and an error naming the usage limit ("usage limit", `usage_limit_reached`; not a bare 429 or rate limit, which Codex retries), and only once the window is at or below the warn level |
 | Subagents | told to return; their tool calls are refused, except handing back; new ones refused | told to return at `SubagentStart`; new ones (`spawn_agent`) refused. The hooks do not say which call comes from a subagent, so a subagent's calls count toward the parent's grace calls and are locked like the parent's |
 | Settings | plugin settings | `$CODEX_HOME/auto-pause.json` (`~/.codex/auto-pause.json` by default), same names. A file that is not a JSON object turns the plugin off with an error naming the file |
 | Status and release | `/auto-pause-status`, `/auto-pause-status release` | type `auto-pause status` or `auto-pause release` as a message; the hook answers and the model never sees it |
 | Handoff folder in the skill | substituted into the skill | named at session start and after `facts.sh` runs |
 | Context-size handoff | `context_handoff_at_percent` | not available |
 | Trust | none extra | trust the hooks in `/hooks`, again after every update. Session start says "auto-pause active"; silence means the hooks are not trusted |
-| Needs | Claude Code 2.1.299 | Node 22.18 or newer; an older Node shows a message and the plugin is off |
+| Needs | Claude Code 2.1.299 | Node 22.18 or newer (23.6 or newer on Node 23); an older Node shows a message and the plugin is off |
 
 Both tools write handoffs to the same `handoff_dir`, and both look in that folder for a newer handoff when one is resumed, so keep the setting the same in both. The resume prompt and the handoff format are the same, so either tool can resume the other's note.
 

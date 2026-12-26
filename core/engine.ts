@@ -141,6 +141,14 @@ export function gate(s: Session, call: 'handoff' | 'agent' | 'rescue' | 'other')
   pause.calls++
 }
 
+// facts.sh can read only git and the clock, so after a shell call runs it the adapter adds usage and the budget.
+export const isFactsCall = (command: unknown) => typeof command === 'string' && command.includes('writing-handoffs/scripts/facts.sh')
+export async function factsLine(s: Session, more = ''): Promise<string> {
+  const now = await s.io.now()
+  const live = Object.values(s.state.windows).filter(w => !w.resetsAt || Date.parse(w.resetsAt) > now).map(w => usage(w.label, w.used, w.resetsAt))
+  return `auto-pause: ${live.join(' ') || 'usage unknown (no current reading).'} Word budget: ${s.cfg.words}.${more}`
+}
+
 // The warn or pause notice waiting for the next tool result, taken once.
 export function takeNotices(s: Session): string[] {
   const { pending } = s.state

@@ -1,10 +1,10 @@
 import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 import { config } from '../core/config.ts'
 import type { Kind } from '../core/config.ts'
-import { SUBAGENT_STOP, applyReadings, expirePause, gate, handoffRead, handoffWritten, isActive, isPauseFile, limitHit, newState, release, statusText, takeNotices, turnEnd } from '../core/engine.ts'
+import { SUBAGENT_STOP, applyReadings, expirePause, factsLine, gate, handoffRead, handoffWritten, isActive, isFactsCall, isPauseFile, limitHit, newState, release, statusText, takeNotices, turnEnd } from '../core/engine.ts'
 import type { Reading, Session, State, Wording } from '../core/engine.ts'
 import type { RawFacts } from '../core/facts.ts'
-import { resumePrompt, todoList, usage } from '../core/handoff.ts'
+import { resumePrompt, todoList } from '../core/handoff.ts'
 import type { Io } from '../core/io.ts'
 import { prepare } from '../core/repo.ts'
 import { isSafeShell } from '../core/shell.ts'
@@ -249,12 +249,7 @@ export const register: Register = (on, options) => {
     const r = await next(e)
     if (r.deny !== undefined) return r
     const context: string[] = []
-    // facts.sh can read only git and the clock, so a manual handoff gets usage and the budget from here.
-    if (e.tool === 'Bash' && String((e as { command?: unknown }).command ?? '').includes('writing-handoffs/scripts/facts.sh')) {
-      const now = await $.clock.now()
-      const live = Object.values(state.windows).filter(w => !w.resetsAt || Date.parse(w.resetsAt) > now).map(w => usage(w.label, w.used, w.resetsAt))
-      context.push(`auto-pause: ${live.join(' ') || 'usage unknown (no current reading).'} Word budget: ${cfg.words}.`)
-    }
+    if (e.tool === 'Bash' && isFactsCall((e as { command?: unknown }).command)) context.push(await factsLine(s))
     const file = (e as { file_path?: unknown }).file_path
     if (FILE_TOOLS.has(e.tool) && !r.isError && typeof file === 'string') {
       const w = await handoffWritten(s, file)

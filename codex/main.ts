@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { SUBAGENT_STOP, applyReadings, expirePause, gate, handoffRead, handoffWritten, isActive, isAbs, isHandoffFile, limitHit, release, statusText, takeNotices, turnEnd } from '../core/engine.ts'
+import { SUBAGENT_STOP, applyReadings, expirePause, factsLine, gate, handoffRead, handoffWritten, isActive, isAbs, isFactsCall, isHandoffFile, limitHit, release, statusText, takeNotices, turnEnd } from '../core/engine.ts'
 import type { Reading, Session, State, Wording } from '../core/engine.ts'
 import { isSafeShell } from '../core/shell.ts'
 import { canon, classify, patchPaths, patchTarget } from './calls.ts'
@@ -77,6 +77,8 @@ async function postToolUse(s: Session, extra: Extra, ev: Event): Promise<string[
       if (isHandoffFile(s.cfg, file)) out.push(...(await handoffWritten(s, file)).context)
     }
   }
+  // Codex does not substitute the handoff folder into the skill, so the line names it.
+  if (ev.tool_name === 'Bash' && isFactsCall(input.command)) out.push(await factsLine(s, ` Handoff folder: ${s.cfg.dir}.`))
   if (ev.tool_name === 'update_plan') {
     const items = Array.isArray(input.plan) ? input.plan : Array.isArray(input.items) ? input.items : undefined
     if (items) extra.todos = items.filter(isObj).map(i => ({ content: i.step ?? i.content, status: i.status }))

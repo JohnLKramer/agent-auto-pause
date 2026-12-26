@@ -5,9 +5,9 @@
 
 Paused 2026-10-19 15:02 · 5h 94% used, resets 17:00 · reason: AUTO-PAUSE
 
-Next session: Sonnet - high. The retry wrapper is designed; what is left is coding it and its tests.
+Next session: Claude Sonnet - high · Codex effort high. The retry wrapper is designed; what is left is coding it and its tests.
 
-Resume prompt (paste into a new Code session):
+Resume prompt (paste into a new Claude Code or Codex session):
 
 ```text
 Resume paused work in /Users/sam/code/billing.

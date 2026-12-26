@@ -1,6 +1,6 @@
 # If facts.sh cannot run
 
-Handoff path: `<project root>/<handoff folder>/<YYYY-MM-DDTHHMM>-<slug>.md`. The handoff folder is the second argument SKILL.md step 2 passes to the script; use `.handoffs` if it is blank, still shows `user_config`, or is not a plain relative path.
+Handoff path: `<project root>/<handoff folder>/<YYYY-MM-DDTHHMM>-<slug>.md`. The handoff folder is the second argument SKILL.md step 2 passes to the script (in Codex, the one named at session start); use `.handoffs` if it is blank, still shows `user_config`, or is not a plain relative path.
 
 Resume prompt, with both absolute paths filled in:
 

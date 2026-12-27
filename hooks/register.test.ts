@@ -1204,7 +1204,7 @@ describe('resume check', () => {
     w.id.value = 's2'; await start($)
     const newer = `${ROOT}/.handoffs/2099-01-01T0000-auto-pause.md`
     w.files.set(newer, handoff('x'))
-    w.store.set(`last:${ROOT}`, { path: newer, prompt: 'x', at: 'x', outcome: 'verified' })
+    w.tracked.value = '.handoffs/2099-01-01T0000-auto-pause.md\n' // git ls-files -o: the newer one lies in the folder
     expect(ctx(await $.tool.call({ tool: 'Read', file_path: path } as never))).toContain('a newer handoff exists for this project')
   })
 })

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0
+
+### Codex support (untested on a live Codex)
+
+- The plugin now also runs in Codex: the same warning, pause, grace calls, lock until a checked handoff exists, facts-only handoff and resume check. It is built from OpenAI's documentation and tested with sample hook inputs only; [docs/codex-live-checklist.md](docs/codex-live-checklist.md) lists what still needs a real Codex.
+- Codex reads usage from its session log. If the log has none, Codex says once that auto-pause is inactive and why.
+- In Codex, type `auto-pause status` or `auto-pause release` as a message. Settings go in `$CODEX_HOME/auto-pause.json`, with the same names as in Claude. The hooks must be trusted (`/hooks` in the CLI, Settings > Hooks in the desktop app, per OpenAI's docs; not yet checked on a live Codex). Needs Node 22.18 or newer (23.6 or newer on Node 23).
+- One handoff format for both tools: a note written in Codex resumes in Claude and the other way round. The newer-handoff warning now looks in the handoff folder, so it also sees the other tool's notes. Keep `handoff_dir` the same in both.
+- The writing-handoffs skill names both tools, and its "Next session" line suggests a Claude model and effort and a Codex effort.
+- The rules moved into a shared `core/`, used by both adapters. Claude's behavior is unchanged.
+- Codex installs from git: `codex plugin marketplace add JohnLKramer/agent-auto-pause`, then `codex plugin add auto-pause@k45sle`; `codex plugin marketplace upgrade k45sle` updates. k45sle/Claude-auto-pause does not have Codex support.
+
 ## 0.2.0
 
 ### Optional handoff when the chat gets long

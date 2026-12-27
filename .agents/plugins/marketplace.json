@@ -1,0 +1,20 @@
+{
+  "name": "k45sle",
+  "interface": {
+    "displayName": "Kassle"
+  },
+  "plugins": [
+    {
+      "name": "auto-pause",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

@@ -137,14 +137,14 @@ You need Node 22.18 or newer (on Node 23, 23.6 or newer). Type `node --version` 
 Codex support is in the fork [JohnLKramer/agent-auto-pause](https://github.com/JohnLKramer/agent-auto-pause). `k45sle/Claude-auto-pause`, named in the Claude install above, does not have it yet. Codex fetches the plugin from git itself:
 
 ```bash
-codex plugin marketplace add JohnLKramer/agent-auto-pause --ref claude/codex-support
+codex plugin marketplace add JohnLKramer/agent-auto-pause
 ```
 
 ```bash
 codex plugin add auto-pause@k45sle
 ```
 
-`--ref claude/codex-support` picks the branch that has Codex support. Once it is merged into the fork's default branch, leave `--ref` out. Instead of the second command you can type `/plugins` in Codex and install auto-pause from there (per OpenAI's docs; not yet checked here).
+Instead of the second command you can type `/plugins` in Codex and install auto-pause from there (per OpenAI's docs; not yet checked here).
 
 Then trust the hooks. Codex runs no plugin hooks until you do. In the Codex CLI, type `/hooks`; in the Codex desktop app, use "Review hooks" or Settings > Hooks (these names come from OpenAI's docs and are not yet checked here). A new session shows "auto-pause active". If it doesn't, the hooks are not trusted and nothing is protected.
 
@@ -154,7 +154,7 @@ To update:
 codex plugin marketplace upgrade k45sle
 ```
 
-This fetches the branch again and refreshes the installed copy; you don't need to run `codex plugin add` again. Then check the hooks are still trusted (`/hooks`, or Settings > Hooks): Codex may ask again after an update.
+This fetches the plugin again and refreshes the installed copy; you don't need to run `codex plugin add` again. Then check the hooks are still trusted (`/hooks`, or Settings > Hooks): Codex may ask again after an update.
 
 ### Use in Codex
 
